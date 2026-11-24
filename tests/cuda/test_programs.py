@@ -1,5 +1,6 @@
 """Check CUDA program lowering without a GPU."""
 
+from fractions import Fraction
 from unittest.mock import Mock
 
 import pytest
@@ -16,6 +17,7 @@ from ren.engine.schedule import schedule
 from ren.ir import Node, Op
 from ren.ir.node import KernelInfo, ParamArg, ToRingArg, ToRnsArg, from_rns_limb_count
 from ren.ir.call import kernel_params
+from ren.polydist import DiscreteGaussian, SparseTernary, Ternary, UniformBounded, UniformModQ
 from ren.ring import Domain, Residue, RingSpec
 from ren.tables import Tables
 from tests.cuda.program_signature import assert_matches_signature
@@ -44,6 +46,14 @@ def _specialized(op: Op, ring: RingSpec, *, arg=None, out_dtype=None, out_size=N
     out_dtype = out_dtype or ring.dtype
     value = Node(op, out_dtype, (source,), arg)
     return Node(Op.SINK, src=(_param(0, out_dtype, out_size or ring.storage_size).store(value),), arg=KernelInfo("cuda:0", ring))
+
+
+def _random(dist) -> Node:
+    ring = RING[:2]
+    key = _param(1, dtypes.uint32, 8)
+    out = _param(0, ring.dtype, ring.storage_size)
+    value = Node(Op.RANDOM, ring.dtype, (key, Node.param(2, Node.const(7, dtypes.uint64))), dist)
+    return Node(Op.SINK, src=(out.store(value),), arg=KernelInfo("cuda:0", ring))
 
 
 def _generated() -> Node:
@@ -98,6 +108,12 @@ CASES = {
         1,
     ),
     "from_rns": (_specialized(Op.FROM_RNS, RING[:2], out_dtype=dtypes.uint32, out_size=N * _limbs), "ren_from_rns_limbs", N, 1),
+    "random_ternary": (_random(Ternary(N)), "ren_random_ternary", N, 0),
+    "random_sparse_ternary": (_random(SparseTernary(N, h=4)), "ren_random_sparse_ternary", None, 0),
+    "random_uniform_bounded": (_random(UniformBounded(N, bound=100)), "ren_random_uniform_bounded", N, 0),
+    "random_uniform_mod_q": (_random(UniformModQ(N)), "ren_random_uniform_mod_q", N * 2, 0),
+    "random_gaussian": (_random(DiscreteGaussian(N, stdev=Fraction(16, 5))), "ren_random_sample", N, 0),
+    "random_large_gaussian": (_random(DiscreteGaussian(N, stdev=Fraction(1 << 20))), "ren_random_large_discrete_gaussian", None, 0),
 }
 
 

@@ -6,7 +6,7 @@ import pytest
 pytest.importorskip("cuda.bindings")
 
 from ren.allocator import BufferSpec
-from ren.backends.cuda.backend import CUDABackend, CUDAKernelProgram
+from ren.backends.cuda.backend import CUDABackend, CUDAProgram
 from ren.backends.cuda.kernels import load_kernel
 from ren.backends.cuda.ntt import _build_merge_ntt_schedule
 from ren.buffer import Buffer
@@ -74,24 +74,23 @@ def test_ntt_matches_merge_and_roundtrip(cuda_device: CUDABackend, n, moduli, dt
 
     launches = phases(Op.INTT if inverse else Op.NTT)
     recovery = phases(Op.NTT if inverse else Op.INTT)
-    phase0, phase1 = (launch.specs[0] for launch, _ in launches)
+    (phase0, _), (phase1, _) = launches
     use_radix8 = backend.arch == "sm_120" and n == 65536 and (dtype is dtypes.uint32 or len(moduli) >= 5)
     assert (int(phase0.func) != int(merge)) == use_radix8
     assert (int(phase1.func) != int(merge)) == use_radix8
     if use_radix8:
         for i, (phase, _) in enumerate(launches):
             name = f"ren_ntt_{direction}_radix8_phase{i}<{coeff_type},{str(lazy).lower()}>"
-            assert int(phase.specs[0].func) == int(backend._compile(source, name))
+            assert int(phase.func) == int(backend._compile(source, name))
         large, small = (phase1, phase0) if inverse else (phase0, phase1)
         grid, threads = (32, 256) if dtype is dtypes.uint32 else (64, 128)
         assert large.grid == (grid, 1, len(moduli)) and large.block == (threads, 1) and large.shared_mem == 8192
         assert small.grid == (1, 128, len(moduli)) and small.block == (64, 1) and small.shared_mem == 512 * dtype.itemsize
     baseline = []
     for (launch, call), phase in zip(launches, _build_merge_ntt_schedule(ring, inverse=inverse), strict=True):
-        spec = replace(launch.specs[0], func=merge, grid=(*phase.grid_xy, len(moduli)), block=phase.block, shared_mem=phase.shared_bytes)
-        ref = replace(launch, specs=[spec])
+        ref = replace(launch, func=merge, grid=(*phase.grid_xy, len(moduli)), block=phase.block, shared_mem=phase.shared_bytes)
         args = (*call.inputs[:-2], Node.const(phase.logm, dtypes.int32), Node.const(phase.outer_count, dtypes.int32))
-        baseline.append((ref, call.src[0].call(*args)))
+        baseline.append((ref, call.body.call(*args)))
     bufs = [Buffer(BufferSpec(dtype, ring.storage_size, backend.device)).allocate() for _ in range(4)]
     np_dtype = np.uint32 if dtype is dtypes.uint32 else np.uint64
     q = np.array(moduli, dtype=np_dtype)[:, None]
@@ -109,9 +108,9 @@ def test_ntt_matches_merge_and_roundtrip(cuda_device: CUDABackend, n, moduli, dt
     bufs[0].copyin(memoryview(data).cast("B"))
     backend.synchronize()
 
-    def run(phase: tuple[CUDAKernelProgram, Node], src: int, dst: int) -> None:
+    def run(phase: tuple[CUDAProgram, Node], src: int, dst: int) -> None:
         launch, call = phase
-        bound = call.src[0].call(slot, output, *call.inputs[2:])
+        bound = call.body.call(slot, output, *call.inputs[2:])
         launch(call_args(bound, lambda arg: resolve_buffer(arg, (bufs[src], bufs[dst]))))
 
     def read(index: int):
