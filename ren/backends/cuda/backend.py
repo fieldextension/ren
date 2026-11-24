@@ -18,12 +18,11 @@ from ren.random import ChaChaRng
 from ren.ring import Residue, RingSpec
 from ren.tables import Tables
 
-from . import api as cuda
+from . import api as cuda, lowering
 from .allocator import CUDAAllocator
 from .compiler import CUDACompiler
 from .graph import CUDAQueueGraphRunner
 from .kernels import get_headers, load_kernel
-from .ntt import _select_ntt_schedule
 from .queue import ComputeQueue, CopyQueue, Signal
 from .renderer import CUDARenderer
 
@@ -129,6 +128,7 @@ class CUDABackend(Backend):
 
         self.sm_count = cuda.device_get_sm_count(device_id)
         self._allocator = CUDAAllocator(self)
+        self.call_lowering = lowering.call_lowering(self.arch)
         self.tables = Tables(device)
         self._block_size_cache: dict[tuple, int] = {}
         self._make_kernel_cache: dict[Node, CUDAKernelProgram] = {}
@@ -230,7 +230,6 @@ class CUDABackend(Backend):
     @cached_property
     def _launch_handlers(self) -> RuleSet:
         return rules([
-            (_specialized({Op.NTT, Op.INTT}), self._build_ntt_launch),
             (_specialized(Op.RESCALE), self._build_rescale_launch),
             (_specialized(Op.TO_RING), self._build_to_ring_launch),
             (_specialized(Op.RANDOM), self._build_random_launch),
@@ -245,28 +244,6 @@ class CUDABackend(Backend):
         func = self._compile(source.arg, sink.arg.name)
         grid, block = self._launch_dims(func, info.threads, info.shared_mem) if info.threads else (info.global_size, info.local_size)
         return [CUDAKernelSpec(func, grid, block, info.shared_mem, fixed_args=[], arg_indices=tuple(range(len(info.params))))]
-
-    def _build_ntt_launch(self, program: Node, *, node: Node) -> list[CUDAKernelSpec]:
-        """Build the NTT launches in phase order, using the output in place after the first phase."""
-        in_slot, out_slot = _launch_indices(program, node)
-        ring = program.src[0].arg.ring
-        inverse = node.op is Op.INTT
-        schedule = _select_ntt_schedule(self.arch, ring, inverse=inverse)
-        rt = self.tables.ring(ring)
-        psis = rt.ntt_psis_inv if inverse else rt.ntt_psis
-        tables = [ctypes.c_void_p(int(buf._buf)) for buf in (psis, rt.primes, rt.mont_p_inv)]
-        if inverse:
-            tables.append(ctypes.c_void_p(int(rt.n_inv._buf)))
-        logn = ctypes.c_int(ring.n.bit_length() - 1)
-
-        specs: list[CUDAKernelSpec] = []
-        for i, phase in enumerate(schedule):
-            func = self._compile_file("ntt.cu", phase.kernel_name)
-            args = [*tables, logn, ctypes.c_int(phase.logm), ctypes.c_int(phase.outer_count)]
-            slots = (in_slot, out_slot) if i == 0 else (out_slot, out_slot)
-            grid = (*phase.grid_xy, len(ring.moduli))
-            specs.append(CUDAKernelSpec(func=func, grid=grid, block=phase.block, shared_mem=phase.shared_bytes, fixed_args=args, arg_indices=slots))
-        return specs
 
     def _build_random_launch(self, program: Node, *, node: Node) -> list[CUDAKernelSpec]:
         key_slot, out_slot = _launch_indices(program, node)
