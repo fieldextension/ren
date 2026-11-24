@@ -12,10 +12,10 @@ from ren.context import DEBUG
 from ren.dtype import DType, dtypes
 from ren.engine.pattern import Pat, RuleSet, pat, rules
 from ren.ir import Op
-from ren.ir.node import Node, from_rns_limb_count
+from ren.ir.node import Node
 from ren.polydist import DiscreteGaussian, SparseTernary, Ternary, UniformBounded, UniformModQ
 from ren.random import ChaChaRng
-from ren.ring import Residue, RingSpec
+from ren.ring import RingSpec
 from ren.tables import Tables
 
 from . import api as cuda, lowering
@@ -28,12 +28,6 @@ from .renderer import CUDARenderer
 
 
 _SCALAR_CTYPES: dict[DType, type[ctypes._SimpleCData]] = {dtypes.int32: ctypes.c_int, dtypes.uint64: ctypes.c_ulonglong}
-
-
-_RESIDUE_MODE = {
-    Residue.NONNEGATIVE: "RenResidueMode::Nonnegative",
-    Residue.BALANCED: "RenResidueMode::Balanced",
-}
 
 
 def _validate_chacha_blocks(blocks: int) -> None:
@@ -230,11 +224,7 @@ class CUDABackend(Backend):
     @cached_property
     def _launch_handlers(self) -> RuleSet:
         return rules([
-            (_specialized(Op.RESCALE), self._build_rescale_launch),
-            (_specialized(Op.TO_RING), self._build_to_ring_launch),
             (_specialized(Op.RANDOM), self._build_random_launch),
-            (_specialized(Op.TO_RNS), self._build_to_rns_launch),
-            (_specialized(Op.FROM_RNS), self._build_from_rns_launch),
             (pat.program(Op.PROGRAM, (pat(Op.SINK), pat(Op.SOURCE))), self._build_source_launch),
         ])
 
@@ -377,123 +367,6 @@ class CUDABackend(Backend):
                 grid = ((ring.n + block[1] - 1) // block[1],)
 
         return [CUDAKernelSpec(func=func, grid=grid, block=block, shared_mem=0, fixed_args=args, arg_indices=(out_slot, key_slot))]
-
-    def _build_to_rns_launch(self, program: Node, *, node: Node) -> list[CUDAKernelSpec]:
-        ring = program.src[0].arg.ring
-        func = self._compile_file("rns_ops.cu", f"ren_to_rns_limbs<{ring.dtype.name}, {node.arg.limb_count}U>")
-        rt = self.tables.ring(ring)
-        launch_size = ring.n * len(ring.moduli)
-        grid, block = self._launch_dims(func, launch_size)
-        args = [
-            ctypes.c_ulonglong(ring.n),
-            ctypes.c_ulonglong(len(ring.moduli)),
-            ctypes.c_void_p(int(rt.primes._buf)),
-            ctypes.c_void_p(int(rt.mont_p_inv._buf)),
-            ctypes.c_void_p(int(rt.mont_r2._buf)),
-            ctypes.c_void_p(int(rt.mont_radix32._buf)),
-        ]
-        return [CUDAKernelSpec(func=func, grid=grid, block=block, shared_mem=0, fixed_args=args, arg_indices=_launch_indices(program, node))]
-
-    def _build_from_rns_launch(self, program: Node, *, node: Node) -> list[CUDAKernelSpec]:
-        ring = program.src[0].arg.ring
-        func = self._compile_file("rns_ops.cu", f"ren_from_rns_limbs<{ring.dtype.name}, {len(ring.moduli)}U, {from_rns_limb_count(ring)}U>")
-        rt = self.tables.ring(ring)
-        launch_size = ring.n  # one thread per coefficient
-        grid, block = self._launch_dims(func, launch_size)
-        args = [
-            ctypes.c_ulonglong(ring.n),
-            ctypes.c_void_p(int(rt.primes._buf)),
-            ctypes.c_void_p(int(rt.mont_p_inv._buf)),
-            ctypes.c_void_p(int(rt.mont_r2._buf)),
-            ctypes.c_void_p(int(rt.mont_radix32._buf)),
-            ctypes.c_void_p(int(rt.crt_inverses._buf)),
-            ctypes.c_void_p(int(rt.crt_partial_prods._buf)),
-            ctypes.c_void_p(int(rt.crt_q._buf)),
-            ctypes.c_void_p(int(rt.crt_q_half._buf)),
-        ]
-        return [CUDAKernelSpec(func=func, grid=grid, block=block, shared_mem=0, fixed_args=args, arg_indices=_launch_indices(program, node))]
-
-    def _build_rescale_launch(self, program: Node, *, node: Node) -> list[CUDAKernelSpec]:
-        src_ring = program.src[0].arg.ring
-        dst_ring = node.arg
-
-        n = src_ring.n
-
-        src_rt = self.tables.ring(src_ring)
-        dst_rt = self.tables.ring(dst_ring)
-        rescale_rt = self.tables.rescale(src_ring, dst_ring)
-
-        quotient = dst_ring.is_quotient_of(src_ring)
-        name = "ren_rescale_quotient" if quotient else "ren_rescale_mixed"
-        removed = len(set(src_ring.moduli) - set(dst_ring.moduli))
-        func = self._compile_file("rescale.cu", f"{name}<{src_ring.dtype.name}, {removed}ULL, {len(dst_ring.moduli)}ULL>")
-        args = [
-            ctypes.c_ulonglong(n),
-            ctypes.c_void_p(int(src_rt.primes._buf)),
-            ctypes.c_void_p(int(dst_rt.primes._buf)),
-            ctypes.c_void_p(int(src_rt.mont_p_inv._buf)),
-            ctypes.c_void_p(int(dst_rt.mont_p_inv._buf)),
-            ctypes.c_void_p(int(rescale_rt.removed_src_indices._buf)),
-            ctypes.c_void_p(int(rescale_rt.dst_src_indices._buf)),
-            ctypes.c_void_p(int(rescale_rt.inv_src._buf)),
-            ctypes.c_void_p(int(rescale_rt.mi_r2_scaled._buf)),
-            ctypes.c_void_p(int(rescale_rt.prod_r2_scaled._buf)),
-            ctypes.c_void_p(int(rescale_rt.inv_prod_mont._buf)),
-        ]
-        if not quotient:
-            args.extend([ctypes.c_void_p(int(rescale_rt.added_prod_removed_mont._buf)), ctypes.c_void_p(int(rescale_rt.added_prod_dst_mont._buf))])
-
-        grid, block = self._launch_dims(func, n)
-        return [CUDAKernelSpec(func=func, grid=grid, block=block, shared_mem=0, fixed_args=args, arg_indices=_launch_indices(program, node))]
-
-    def _build_to_ring_launch(self, program: Node, *, node: Node) -> list[CUDAKernelSpec]:
-        src_ring = program.src[0].arg.ring
-        dst_ring = node.arg.ring
-
-        n_coeffs = src_ring.n
-        num_src = len(src_ring.moduli)
-        num_dst = len(dst_ring.moduli)
-
-        mode = _RESIDUE_MODE[node.arg.residue]
-        is_prefix_extend = num_dst > num_src and dst_ring.moduli[:num_src] == src_ring.moduli
-        if is_prefix_extend:
-            func = self._compile_file("rns_ops.cu", f"ren_rns_prefix_extend<{src_ring.dtype.name}, {num_src}ULL, {num_dst}ULL, {mode}>")
-            bc = self.tables.base_change(src_ring, dst_ring)
-            dst_rt = self.tables.ring(dst_ring)
-            # Prefix extension keeps the existing limbs and synthesizes the new
-            # ones with Montgomery tables.
-            launch_size = n_coeffs * num_dst
-            grid, block = self._launch_dims(func, launch_size)
-            args = [
-                ctypes.c_ulonglong(n_coeffs),
-                ctypes.c_void_p(int(dst_rt.primes._buf)),
-                ctypes.c_void_p(int(dst_rt.mont_p_inv._buf)),
-                ctypes.c_void_p(int(bc.inv_src._buf)),
-                ctypes.c_void_p(int(bc.mi_r2_scaled._buf)),
-                ctypes.c_void_p(int(bc.prod_r2_scaled._buf)),
-            ]
-        else:
-            func = self._compile_file("base_change.cu", f"ren_base_change_coeff<{src_ring.dtype.name}, {num_src}ULL, {num_dst}ULL, {mode}>")
-            bc = self.tables.base_change(src_ring, dst_ring)
-            dst_rt = self.tables.ring(dst_ring)
-            src_rt = self.tables.ring(src_ring)
-            # General base change may mix copied limbs and lifted limbs, so the
-            # kernel receives both the shared-prime index map and the full CRT
-            # tables for the remaining destinations.
-            grid, block = self._launch_dims(func, n_coeffs)
-            args = [
-                ctypes.c_ulonglong(n_coeffs),
-                ctypes.c_void_p(int(src_rt.primes._buf)),
-                ctypes.c_void_p(int(dst_rt.primes._buf)),
-                ctypes.c_void_p(int(src_rt.mont_p_inv._buf)),
-                ctypes.c_void_p(int(dst_rt.mont_p_inv._buf)),
-                ctypes.c_void_p(int(bc.dst_src_indices._buf)),
-                ctypes.c_void_p(int(bc.inv_src._buf)),
-                ctypes.c_void_p(int(bc.mi_r2_scaled._buf)),
-                ctypes.c_void_p(int(bc.prod_r2_scaled._buf)),
-            ]
-
-        return [CUDAKernelSpec(func=func, grid=grid, block=block, shared_mem=0, fixed_args=args, arg_indices=_launch_indices(program, node))]
 
 
 __all__ = ["CUDABackend"]

@@ -14,10 +14,11 @@ from ren.engine.codegen import to_program
 from ren.engine.realize import compile_linear
 from ren.engine.schedule import schedule
 from ren.ir import Node, Op
-from ren.ir.node import KernelInfo, ParamArg
+from ren.ir.node import KernelInfo, ParamArg, ToRingArg, ToRnsArg, from_rns_limb_count
 from ren.ir.call import kernel_params
-from ren.ring import Domain, RingSpec
+from ren.ring import Domain, Residue, RingSpec
 from ren.tables import Tables
+from tests.cuda.program_signature import assert_matches_signature
 from ren.poly import Poly
 from tests.utils import _ring, render_cuda
 
@@ -71,10 +72,61 @@ def test_ntt_rotation_and_multiplication_share_cuda_source():
     assert render_cuda(rotate.body) == render_cuda(mul.body)
 
 
+_mixed = RingSpec(N, (RING.moduli[0], RING.moduli[3]), dtype=RING.dtype)
+_limbs = from_rns_limb_count(RING[:2])
+
+# Kernel body, expected entry point, thread count (None for explicit dimensions), output slot.
+CASES = {
+    "rescale_quotient": (_specialized(Op.RESCALE, RING[:3], arg=RING[:2], out_size=RING[:2].storage_size), "ren_rescale_quotient", N, 1),
+    "rescale_mixed": (_specialized(Op.RESCALE, RING[:3], arg=_mixed, out_size=_mixed.storage_size), "ren_rescale_mixed", N, 1),
+    "to_ring_prefix": (
+        _specialized(Op.TO_RING, RING[:2], arg=ToRingArg(RING[:3]), out_size=RING[:3].storage_size),
+        "ren_rns_prefix_extend",
+        N * 3,
+        1,
+    ),
+    "to_ring_base_change": (
+        _specialized(Op.TO_RING, RING[:2], arg=ToRingArg(RING[2:], Residue.NONNEGATIVE), out_size=RING[2:].storage_size),
+        "ren_base_change_coeff",
+        N,
+        1,
+    ),
+    "to_rns": (
+        _specialized(Op.TO_RNS, RING[:2], arg=ToRnsArg(RING[:2], 3), in_dtype=dtypes.uint32, in_size=N * 3),
+        "ren_to_rns_limbs",
+        N * 2,
+        1,
+    ),
+    "from_rns": (_specialized(Op.FROM_RNS, RING[:2], out_dtype=dtypes.uint32, out_size=N * _limbs), "ren_from_rns_limbs", N, 1),
+}
+
+
 def _lower(body: Node) -> tuple[Node, ...]:
     """Return the CUDA calls for this scheduled kernel."""
     call = body.call(*kernel_params(body.toposort()))
     return compile_linear(Node(Op.LINEAR, src=(call,))).src
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_lowered_program_matches_kernel_signature(case, python_tables):
+    body, name, threads, out = CASES[case]
+    (call,) = _lower(body)
+    info = call.body.arg
+    assert call.body.src[0].arg.name.split("<", 1)[0] == name
+    assert info.outs == (out,)
+    if threads is None:
+        assert info.threads == 0 and info.global_size and info.local_size
+    else:
+        assert info.threads == threads and not info.global_size and not info.local_size
+    assert_matches_signature(call)
+
+
+def test_lowered_rescale_binds_caller_operands(python_tables):
+    body = CASES["rescale_quotient"][0]
+    out, source = kernel_params(body.toposort())
+    args = [(Node.param(i, out), Node.param(i + 1, source)) for i in (4, 6)]
+    linear = compile_linear(Node(Op.LINEAR, src=tuple(body.call(*pair) for pair in args)))
+    assert [call.inputs[:2] for call in linear.src] == [(src, dst) for dst, src in args]
 
 
 @pytest.mark.parametrize("body", [_generated(), _specialized(Op.NTT, RING[:2])], ids=["generated", "ntt"])
