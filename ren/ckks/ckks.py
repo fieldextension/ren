@@ -560,7 +560,10 @@ def _switch_secret(
 
 
 def _shortest_rotation_path(known: Collection[int], targets: set[int], base_elts: Sequence[int], modulus: int) -> list[tuple[int, int, int]]:
-    """Find a shortest path from any known Galois element to a target. Each edge is (source, base, destination)."""
+    """Find a shortest path from a known Galois element to an unreached target.
+
+    Each edge is (source, base, destination). Return an empty list if no such path exists.
+    """
     parents: dict[int, tuple[int, int] | None] = dict.fromkeys(known)
     queue = deque(known)
     while queue:
@@ -800,7 +803,7 @@ class Ciphertext(SlotArithmetic[Plaintext | Scalar], RLWECiphertext):
 
         Positive steps rotate left; negative steps rotate right.
         For each step, a value at slot i moves to slot (i - step) % slot_count.
-        Batch rotations reuse intermediates to reach the nearest remaining target.
+        For a list of steps, return the rotations in the requested order and reuse intermediate ciphertexts where possible.
         """
         offsets = [step] if isinstance(step, int) else step
         keyset = context().keyset
@@ -810,10 +813,9 @@ class Ciphertext(SlotArithmetic[Plaintext | Scalar], RLWECiphertext):
         targets = set(elts)
         targets.discard(1)
 
-        # Direct rotations share the mod-raised digits of self.a. Each gives the same ciphertext
-        # as a separate one-hop rotation and can seed a path to another target.
         rotated: dict[int, Ciphertext] = {1: self}
         direct = targets & set(base_elts)
+        # Direct keys with the same P basis and digit layout use identical mod-raised digits of self.a.
         hoisted = _decompose_and_modraise(self.a, keyset.get_galois_key(next(iter(direct)))) if len(direct) > 1 else None
         for elt in direct:
             rotated[elt] = self._rotate_by_galois_elt(elt, hoisted=hoisted)
