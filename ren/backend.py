@@ -4,8 +4,13 @@ from typing import Any, Protocol
 
 from ren.allocator import Allocator
 from ren.buffer import Buffer
+from ren.dtype import DType
 from ren.ir.node import Node
 from ren.random import ChaChaRng
+
+
+class Renderer(Protocol):
+    supported_dtypes: frozenset[DType]
 
 
 class GraphRunner(Protocol):
@@ -27,6 +32,10 @@ class Backend(ABC):
 
     @property
     @abstractmethod
+    def renderer(self) -> Renderer: ...
+
+    @property
+    @abstractmethod
     def allocator(self) -> Allocator: ...
 
     @abstractmethod
@@ -43,8 +52,8 @@ class Backend(ABC):
 
     @abstractmethod
     def make_kernel(self, ast: Node) -> Callable[[Sequence[Any]], None]:
-        """Return a kernel that takes resolved runtime arguments."""
+        """Build a lowered compute SINK into a kernel that takes resolved runtime arguments."""
         ...
 
 
-__all__ = ["Backend", "GraphRunner"]
+__all__ = ["Backend", "GraphRunner", "Renderer"]

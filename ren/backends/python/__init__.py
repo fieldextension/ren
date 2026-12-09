@@ -12,17 +12,13 @@ from ren.allocator import Allocator
 from ren.backend import Backend
 from ren.buffer import BufferSpec
 from ren.dtype import DType, dtypes, to_np_dtype
-from ren.engine import codegen
 from ren.engine.pattern import pat, rules
 from ren.ir import Node, Op, ToRingArg
-from ren.kernel import KernelSpec
 from ren.backends.python.random import rand
 from ren.random import ChaChaRng
 from ren.ring import Residue, RingSpec
 from ren.tables import Tables
 
-
-SUPPORTED_DTYPES = frozenset({dtypes.bool, dtypes.index, dtypes.uint32, dtypes.uint64})
 
 # Batch at most 64K coefficients, or one row for larger degrees.
 _NTT_BATCH_COEFFS = 1 << 16
@@ -63,12 +59,13 @@ def _cast(val: Any, dtype: DType) -> np.ndarray:
 
 
 class PythonProgram:
-    def __init__(self, backend: PythonBackend, spec: KernelSpec):
-        self.backend, self.ring = backend, spec.ring
-        self.params = spec.params
+    def __init__(self, backend: PythonBackend, sink: Node):
+        self.backend, self.ring = backend, sink.arg.ring
+        nodes = tuple(sink.toposort())
+        self.params = tuple(n for n in nodes if n.op is Op.PARAM)
         self.program = []
-        needed = set(spec.stores)
-        for node in reversed(spec.program):
+        needed = set(sink.src)
+        for node in reversed(nodes):
             if node not in needed or node.op is Op.PARAM:
                 continue
             if (prepared := _handlers.match(node)) is None:
@@ -116,7 +113,13 @@ class PythonAllocator(Allocator):
         dest[:size] = src[:size]
 
 
+class PythonRenderer:
+    supported_dtypes = frozenset({dtypes.bool, dtypes.index, dtypes.uint32, dtypes.uint64})
+
+
 class PythonBackend(Backend):
+    renderer = PythonRenderer()
+
     def __init__(self) -> None:
         self._allocator = PythonAllocator()
         self.tables = Tables("python")
@@ -136,7 +139,7 @@ class PythonBackend(Backend):
 
     def make_kernel(self, ast: Node) -> PythonProgram:
         if (program := self._make_kernel_cache.get(ast)) is None:
-            program = self._make_kernel_cache[ast] = PythonProgram(self, KernelSpec(codegen.lower_kernel(ast, SUPPORTED_DTYPES)))
+            program = self._make_kernel_cache[ast] = PythonProgram(self, ast)
         return program
 
     def set_default_rng(self, rng: ChaChaRng):

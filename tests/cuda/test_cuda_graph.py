@@ -12,25 +12,22 @@ pytest.importorskip("cuda.bindings")
 
 from ren.allocator import BufferSpec
 import ren
-from ren.backends.cuda import SUPPORTED_DTYPES
 from ren.backends.cuda import api as cuda_api
 from ren.backends.cuda import graph as cuda_graph
 from ren.backends.cuda.backend import CUDABackend, CUDAKernelSpec, CUDAKernelProgram
 from ren.backends.cuda.queue import Signal
 from ren.device import Device
 from ren.backends.cuda.graph import CUDAQueueGraphRunner, _compute_deps
-from ren.backends.cuda.renderer import CUDARenderer
 from ren.buffer import Buffer
 from ren.context import Context
 from ren.dtype import dtypes
-from ren.engine.codegen import lower_kernel
 from ren.ir import Op
 from ren.kernel import KernelInfo
 from ren.ir.node import Node, ParamArg
 from ren.poly import Poly
 from ren.ring import Domain
 
-from tests.utils import _ring
+from tests.utils import _ring, render_cuda
 
 
 def _buf(size: int, *, offset: int = 0, base: Buffer | None = None) -> Buffer:
@@ -112,12 +109,9 @@ def test_generated_kernel_name_is_stable():
     root = Node(Op.MOD_REDUCE, ring.dtype, src=(load,))
     store = out_slot.index(gidx).store(root)
 
-    renderer = CUDARenderer()
-
     def render(domain: Domain):
         body = Node(Op.SINK, src=(store,), arg=KernelInfo("cuda:0", ring, domain))
-        spec = lower_kernel(body, SUPPORTED_DTYPES)
-        return renderer.render(tuple(spec.toposort()))
+        return render_cuda(body)
 
     a, b = render(Domain.COEFF), render(Domain.NTT)
     assert a == b

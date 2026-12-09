@@ -1562,7 +1562,7 @@ def test_prune_preserves_nonfirst_constant_output(monkeypatch):
         for value, buf in enumerate(call_buffers(call, bindings), 1):
             buf.copyin(memoryview(bytes([value]) * buf.nbytes))
 
-    monkeypatch.setattr(importlib.import_module("ren.engine.jit"), "compile_linear", lower)
+    monkeypatch.setattr(importlib.import_module("ren.engine.jit"), "compile_programs", lower)
     monkeypatch.setattr(importlib.import_module("ren.engine.realize"), "run_call", constants)
     replay = _prepare_prune(linear, [x.buffer])
     (call,) = replay.src

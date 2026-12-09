@@ -4,6 +4,8 @@ from typing import Any
 
 from ren.buffer import Buffer
 from ren.device import Device
+from ren.engine.codegen import lower_kernel
+from ren.engine.memory import plan_memory
 from ren.ir import Op
 from ren.ir.node import Node
 from ren.kernel import KernelInfo
@@ -77,15 +79,30 @@ capturing: dict[object, list[Node]] = {}
 
 
 def compile_linear(linear: Node) -> Node:
-    """Compile a scheduled LINEAR before executing its calls."""
+    """Record scheduled calls for JIT replay, bind storage, and compile their kernels."""
     assert linear.op is Op.LINEAR
+    if not linear.src:
+        return linear
+    for calls in capturing.values():
+        calls.extend(linear.src)
+    return compile_programs(linear.substitute(plan_memory(linear)))
+
+
+def compile_programs(linear: Node) -> Node:
+    """Lower compute calls and build their kernels after storage has been bound."""
+    calls = []
     for call in linear.src:
         body = call.src[0]
-        if body.op is not Op.COPY:
-            assert body.op is Op.SINK and isinstance(body.arg, KernelInfo)
-            with trace(f"make_kernel:kernel_{call_op(call).name.lower()}", device=body.arg.device):
-                Device[body.arg.device].make_kernel(body)
-    return linear
+        if body.op is Op.COPY:
+            calls.append(call)
+            continue
+        assert body.op is Op.SINK and isinstance(body.arg, KernelInfo)
+        backend = Device[body.arg.device]
+        with trace(f"make_kernel:kernel_{call_op(call).name.lower()}", device=body.arg.device):
+            body = lower_kernel(body, backend.renderer.supported_dtypes)
+            backend.make_kernel(body)
+        calls.append(body.call(*call.inputs))
+    return linear.replace(src=tuple(calls))
 
 
 def _copy(dst: Buffer, src: Buffer) -> None:
