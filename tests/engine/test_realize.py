@@ -35,9 +35,9 @@ def test_python_kernel_releases_input_storage(readonly):
         output = Buffer(spec).allocate(opaque=bytes(source.nbytes) if readonly else None)
         if readonly:
             with pytest.raises(ValueError, match="read-only"):
-                kernel([output, source])
+                kernel([output._buf, source._buf])
         else:
-            kernel([output, source])
+            kernel([output._buf, source._buf])
         return weakref.ref(data), output
 
     source_ref, output = execute()
@@ -61,7 +61,7 @@ def test_python_kernel_bounds_temporary_memory():
 
     tracemalloc.start()
     try:
-        kernel([output, source])
+        kernel([output._buf, source._buf])
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
@@ -89,7 +89,7 @@ def test_python_kernel_preserves_modular_and_word_arithmetic(dtype):
     inputs = [Buffer(spec).allocate(opaque=np.asarray(values, dtype=to_np_dtype(dtype))) for values in (left_values, right_values)]
     output = Buffer(spec).allocate()
 
-    kernel([output, *inputs])
+    kernel([buf._buf for buf in (output, *inputs)])
 
     radix = 1 << (dtype.itemsize * 8)
     expected = []

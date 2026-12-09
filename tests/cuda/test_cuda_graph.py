@@ -23,7 +23,6 @@ from ren.backends.cuda.renderer import CUDARenderer
 from ren.buffer import Buffer
 from ren.context import Context
 from ren.dtype import dtypes
-from ren.engine.realize import call_buffers
 from ren.engine.codegen import lower_kernel
 from ren.ir import Op
 from ren.kernel import KernelInfo
@@ -46,7 +45,7 @@ def _call(op: Op, bufs: list[Buffer], writes: tuple[int, ...] = (0,)) -> Node:
 
 
 def _deps(calls: Sequence[Node]) -> list[list[int]]:
-    return _compute_deps(calls, [call_buffers(call) for call in calls])
+    return _compute_deps(calls, {src: src.buffer for call in calls for src in call.inputs})
 
 
 def test_compute_deps_tracks_every_output():
@@ -202,6 +201,26 @@ def test_jit_collection_preserves_active_cuda_context():
         signal.synchronize()
     finally:
         signal.close()
+
+
+@pytest.mark.requires_multi_gpu
+def test_graph_replays_peer_and_host_copies_with_unallocated_peer_source():
+    peer = Node.from_buffer(Buffer(BufferSpec(dtypes.uint8, 4, "cuda:0", nolru=True)))
+    host = Buffer(BufferSpec(dtypes.uint8, 4, "python"))
+    host_param = Node.param(0, Node.from_buffer(host))
+    outputs = [Buffer(BufferSpec(dtypes.uint8, 4, "cuda:1")).ensure_allocated() for _ in range(2)]
+    calls = tuple(
+        Node.param(1, src).copy_to_device(dst.device).call(Node.from_buffer(dst), src) for dst, src in zip(outputs, (peer, host_param), strict=True)
+    )
+    runner = CUDAQueueGraphRunner(Node(Op.LINEAR, src=calls), [host])
+    try:
+        assert runner._graph_exec is not None
+        peer.buffer.copyin(memoryview(b"peer"))
+        host.copyin(memoryview(b"host"))
+        runner([host])
+        assert [bytes(dst.as_buffer()) for dst in outputs] == [b"peer", b"host"]
+    finally:
+        runner.close()
 
 
 @pytest.mark.requires_multi_gpu

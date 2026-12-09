@@ -14,7 +14,7 @@ from ren.ir.node import ParamArg
 from ren.kernel import KernelInfo
 from ren.ring import Domain
 from ren.ckks.utils import get_prev_prime
-from tests.utils import eval_scalar, mixed_prime_ring
+from tests.utils import eval_scalar, mixed_prime_ring, run_kernel
 
 
 @pytest.mark.parametrize("supported", [PYTHON_SUPPORTED_DTYPES, CUDA_SUPPORTED_DTYPES])
@@ -74,7 +74,7 @@ def test_modular_lowering_executes_mixed_prime_arithmetic(dtype):
     buffers = [Buffer(BufferSpec(dtype, ring.storage_size, device)).ensure_allocated() for _ in slots]
     for buffer, data in zip(buffers[-2:], (xs, ys)):
         buffer.copyin(memoryview(np.array(data, dtype=np_dtype)).cast("B"))
-    backend.make_kernel(ast)(buffers)
+    run_kernel(ast, buffers)
     backend.synchronize()
     expected = [[], [], [], []]
     radix = 1 << (dtype.itemsize * 8)

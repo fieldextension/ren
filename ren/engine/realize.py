@@ -1,5 +1,6 @@
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from typing import Any
 
 from ren.buffer import Buffer
 from ren.device import Device
@@ -53,6 +54,16 @@ def call_buffers(call: Node, bindings: Sequence[Buffer] = ()) -> list[Buffer]:
     return [src.buffer if src.op is Op.BUFFER else resolve_buffer(src, bindings) for src in call.inputs]
 
 
+def call_args(call: Node, get_buffer: Callable[[Node], Buffer]) -> list[Any]:
+    """Resolve the operands passed to a compute kernel."""
+    return [get_buffer(src).ensure_allocated()._buf for src in call.inputs]
+
+
+def copy_buffers(call: Node, bindings: Sequence[Buffer]) -> tuple[Buffer, Buffer]:
+    dst, src = call_buffers(call, bindings)
+    return dst.ensure_allocated(), src.ensure_allocated()
+
+
 def call_op(call: Node) -> Op:
     """Return the operation computed by a CALL body."""
     body = call.src[0]
@@ -91,12 +102,12 @@ def _copy(dst: Buffer, src: Buffer) -> None:
 
 def run_call(call: Node, bindings: Sequence[Buffer] = ()) -> None:
     """Run a compiled CALL with its buffer arguments resolved against the current bindings."""
-    bufs = [buf.ensure_allocated() for buf in call_buffers(call, bindings)]
     body = call.src[0]
     if body.op is Op.COPY:
-        _copy(*bufs)
+        _copy(*copy_buffers(call, bindings))
     else:
-        Device[call.device].make_kernel(body)(bufs)
+        kernel = Device[call.device].make_kernel(body)
+        kernel(call_args(call, lambda src: resolve_buffer(src, bindings)))
 
 
 def run_linear(linear: Node, bindings: Sequence[Buffer] = ()) -> None:

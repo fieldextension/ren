@@ -1,5 +1,6 @@
 import ctypes
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import cache, cached_property
@@ -48,8 +49,8 @@ class CUDAKernelSpec:
     fixed_args: list[Any]
     buf_indices: tuple[int, ...]
 
-    def args(self, bufs: list[Buffer]) -> list[Any]:
-        return [ctypes.c_void_p(int(bufs[i]._buf)) for i in self.buf_indices] + self.fixed_args
+    def args(self, values: Sequence[int]) -> list[Any]:
+        return [ctypes.c_void_p(int(values[i])) for i in self.buf_indices] + self.fixed_args
 
 
 @dataclass
@@ -57,10 +58,11 @@ class CUDAKernelProgram:
     specs: list[CUDAKernelSpec]
     backend: CUDABackend
 
-    def __call__(self, bufs: list[Buffer]) -> None:
+    def __call__(self, values: Sequence[int]) -> None:
         cuda.ctx_set_current(self.backend.context)
         for spec in self.specs:
-            self.backend.compute_queue.launch(spec.func, spec.grid, spec.block, spec.args(bufs), spec.shared_mem)
+            args = spec.args(values)
+            self.backend.compute_queue.launch(spec.func, spec.grid, spec.block, args, spec.shared_mem)
 
 
 class CUDABackend(Backend):

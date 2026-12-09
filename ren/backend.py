@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
-from typing import Callable, Protocol
+from collections.abc import Callable, Sequence
+from typing import Any, Protocol
 
 from ren.allocator import Allocator
 from ren.buffer import Buffer
@@ -41,8 +42,8 @@ class Backend(ABC):
     def set_default_rng(self, rng: ChaChaRng): ...
 
     @abstractmethod
-    def make_kernel(self, ast: Node) -> Callable[[list[Buffer]], None]:
-        """Create a callable that runs a compute SINK carrying KernelInfo on caller-provided buffers."""
+    def make_kernel(self, ast: Node) -> Callable[[Sequence[Any]], None]:
+        """Return a kernel that takes resolved runtime arguments."""
         ...
 
 

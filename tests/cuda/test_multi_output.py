@@ -3,8 +3,6 @@ import re
 from contextlib import nullcontext
 from functools import reduce
 from operator import add
-from types import SimpleNamespace
-from typing import cast
 from unittest.mock import Mock
 
 import numpy as np
@@ -157,8 +155,7 @@ def test_cuda_dot_body_owns_arguments_outputs_and_cache(dtype, axis, monkeypatch
     assert f"const {dtype.name}* __restrict__ buf0" in params
     assert f"{dtype.name}* buf4" in params and f"{dtype.name}* buf7" in params
 
-    buffers = [[SimpleNamespace(_buf=base + i) for i in range(10)] for base in (100, 200)]
-    first_args, second_args = (first.specs[0].args(cast(list[Buffer], bufs)) for bufs in buffers)
+    first_args, second_args = (first.specs[0].args(range(base, base + 10)) for base in (100, 200))
     assert [arg.value for arg in first_args] == [100 + i for i in spec.slots]
     assert [arg.value for arg in second_args] == [200 + i for i in spec.slots]
 
