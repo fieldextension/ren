@@ -205,21 +205,11 @@ class CUDAQueueGraphRunner:
 
         device = calls[0].device
         assert Device.is_cuda(device), f"{device!r} is not a CUDA device"
-        backend = Device[device]
-        for call in calls:
-            if call.device != backend.device:
-                raise ValueError(f"call device {call.device} != backend {backend.device}")
-            body_op = call.src[0].op
-            if body_op is Op.COPY:
-                if len(call.inputs) != 2 or call.inputs[0].device != backend.device:
-                    raise ValueError("unsupported COPY call")
-            elif body_op is not Op.SINK:
-                raise ValueError(f"unsupported op {body_op}")
+        self.backend: CUDABackend = Device[device]
         inputs = dict.fromkeys(src for call in calls for src in call.inputs)
         # Peer allocation can change the current context. Allocate before selecting the graph's context.
         buffers = {src: resolve_buffer(src, bindings).ensure_allocated() for src in inputs}
 
-        self.backend: CUDABackend = backend
         self.calls = calls
         deps = _compute_deps(calls, buffers)
         self._owned_signals: list[Signal] = []

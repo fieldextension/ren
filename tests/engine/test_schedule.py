@@ -906,6 +906,17 @@ def test_kernel_rejects_conflicting_parameter_definitions():
         lower_kernel(ast, PythonRenderer.supported_dtypes)
 
 
+@pytest.mark.parametrize(
+    "devices", [("python",), ("python", "python", "python"), ("cuda:0", "python")], ids=["missing-src", "extra-src", "wrong-dst"]
+)
+def test_compilation_rejects_invalid_copy_operands(devices):
+    src = Node.new_buffer("python", 1, dtypes.uint8)
+    body = Node.param(1, src).copy_to_device("python")
+    call = body.call(*(Node.new_buffer(device, 1, dtypes.uint8) for device in devices))
+    with pytest.raises(ValueError):
+        compile_linear(Node(Op.LINEAR, src=(call,)))
+
+
 @pytest.mark.parametrize("device", ["python", pytest.param("cuda:0", marks=pytest.mark.requires_cuda)])
 @pytest.mark.parametrize("op", [Op.SINK, Op.COPY])
 def test_execution_uses_bound_outputs_without_return_values(device, op):

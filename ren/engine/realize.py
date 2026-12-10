@@ -6,9 +6,8 @@ from ren.buffer import Buffer
 from ren.device import Device
 from ren.engine.codegen import lower_kernel
 from ren.engine.memory import plan_memory
-from ren.ir import Op
+from ren.ir import Op, spec
 from ren.ir.node import Node
-from ren.kernel import KernelInfo
 from ren.prof import trace
 
 
@@ -90,18 +89,17 @@ def compile_linear(linear: Node) -> Node:
 
 def compile_programs(linear: Node) -> Node:
     """Lower compute calls and build their kernels after storage has been bound."""
+    spec.validate(linear.src, spec.scheduled_call)
     calls = []
     for call in linear.src:
         body = call.src[0]
-        if body.op is Op.COPY:
-            calls.append(call)
-            continue
-        assert body.op is Op.SINK and isinstance(body.arg, KernelInfo)
-        backend = Device[body.arg.device]
-        with trace(f"make_kernel:kernel_{call_op(call).name.lower()}", device=body.arg.device):
-            body = lower_kernel(body, backend.renderer.supported_dtypes)
-            backend.make_kernel(body)
-        calls.append(body.call(*call.inputs))
+        if body.op is Op.SINK:
+            backend = Device[body.arg.device]
+            with trace(f"make_kernel:kernel_{call_op(call).name.lower()}", device=body.arg.device):
+                body = lower_kernel(body, backend.renderer.supported_dtypes)
+                backend.make_kernel(body)
+            call = body.call(*call.inputs)
+        calls.append(call)
     return linear.replace(src=tuple(calls))
 
 
