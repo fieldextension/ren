@@ -1,4 +1,3 @@
-from abc import ABC, abstractmethod
 from collections import Counter
 from collections.abc import Sequence
 
@@ -40,12 +39,13 @@ _ALU_FORMATS = {
     Op.WHERE: "({} ? {} : {})",
 }
 
-_expr_rules = rules([
+cstyle_rules = rules([
     (pat(Op.CONST).cast(name="n"), lambda n, values: _literal(n)),
     # Index arithmetic wraps as unsigned; widening preserves the signed index value.
     (pat.x(dtype=dtypes.index).cast(dtypes.uint128), lambda x, values: f"((unsigned __int128)((long long){values[x]}))"),
     (pat.x.cast(name="n"), lambda n, x, values: f"(({_c_type(n.dtype)}){values[x]})"),
     (pat.buf.index(pat.idx), lambda buf, idx, values: f"{values[buf]}[{values[idx]}]"),
+    (pat.ptr.load(), lambda ptr, values: values[ptr]),
     (pat.ptr.store(pat.value), lambda ptr, value, values: f"{values[ptr]} = {values[value]};"),
     (pat(Op.GIDX), lambda values: "idx"),
     (pat.n(_ALU_FORMATS), lambda n, values: _ALU_FORMATS[n.op].format(*(values[s] for s in n.src))),
@@ -69,35 +69,19 @@ def _params(nodes: Sequence[Node], names: dict[Node, str]) -> str:
     return ", ".join(parts)
 
 
-class CStyleRenderer(ABC):
+class CStyleRenderer:
     """Renders a lowered kernel's scalar program as C statements over `idx`.
 
-    Targets supply the function around the statements and the spellings that differ.
+    Targets supply the function around the statements and add rules for the spellings that differ.
     """
 
-    def __init__(self) -> None:
-        self._rules = (
-            rules([
-                (pat.n(Op.BITREVERSE, pat.x), lambda n, x, values: self.render_bitreverse(values[x], n.arg)),
-                (pat.ptr.load(), lambda ptr, values: self.render_load(values[ptr])),
-            ])
-            + _expr_rules
-        )
-
-    @abstractmethod
-    def render_table(self, name: str, values, dtype: str) -> str: ...
-
-    @abstractmethod
-    def render_load(self, ptr: str) -> str: ...
-
-    @abstractmethod
-    def render_bitreverse(self, x: str, bits: int) -> str: ...
+    _rules = cstyle_rules
 
     def render_body(self, nodes: Sequence[Node]) -> tuple[list[str], str, list[str]]:
-        """Return the table definitions, the parameter list, and the statements for element `idx`."""
+        """Return the table declarations, the parameter list, and the statements for element `idx`."""
         tables = {n: f"table{i}" for i, n in enumerate(n for n in nodes if n.op is Op.CONST_ARRAY)}
         lines, expr_for = self._render_expr(nodes, tables)
-        arrays = [self.render_table(name, node.arg, _c_type(node.dtype)) for node, name in tables.items()]
+        arrays = [c_array(name, node.arg, _c_type(node.dtype)) for node, name in tables.items()]
         return arrays, _params(nodes, expr_for), lines
 
     def _render_expr(self, program: Sequence[Node], tables: dict[Node, str]) -> tuple[list[str], dict[Node, str]]:
@@ -134,4 +118,4 @@ class CStyleRenderer(ABC):
         return lines, expr_for
 
 
-__all__ = ["CStyleRenderer", "c_array"]
+__all__ = ["CStyleRenderer", "cstyle_rules"]
