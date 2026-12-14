@@ -1,9 +1,9 @@
-import shlex
 import shutil
 
 import pytest
 
-from ren.context import CC
+from ren.backends.c.compiler import CCompiler
+from ren.context import Context
 from ren.device import Device
 from ren.dtype import dtypes
 from ren.ir import Op
@@ -12,7 +12,15 @@ from ren.poly import Poly
 
 from tests.utils import eval_scalar, mixed_prime_ring, rand_int_arr
 
-pytestmark = pytest.mark.skipif(shutil.which(shlex.split(CC.value)[0]) is None, reason="requires a C compiler")
+pytestmark = pytest.mark.skipif(shutil.which(CCompiler().args[0]) is None, reason="requires a C compiler")
+
+
+def test_disabled_cache_leaves_cache_dir_untouched(tmp_path):
+    cache_dir = tmp_path / "cache"
+    with Context(CCACHE=0, CACHE_DIR=str(cache_dir)):
+        lib = CCompiler().compile("int add(int a, int b) { return a + b; }")
+        assert lib.add(2, 3) == 5
+    assert not cache_dir.exists()
 
 
 def _bitreverse(x: Node, bits: int) -> Node:
