@@ -26,8 +26,9 @@ def _bitreverse(x: Node, bits: int) -> Node:
         (dtypes.uint64, lambda x, y: (x < y).where(x * y + x, x - y), lambda x, y: x * y + x if x < y else x - y),
         (dtypes.uint64, lambda x, y: ((x.cast(dtypes.uint128) * y.cast(dtypes.uint128)) >> 64).cast(dtypes.uint64), lambda x, y: (x * y) >> 64),
         (dtypes.uint64, lambda x, y: _bitreverse(x, 10) + y, lambda x, y: (int(f"{x:064b}"[::-1], 2) >> 54) + y),
+        (dtypes.uint32, lambda _, y: y + y, lambda _, y: 2 * y),
     ],
-    ids=["select-uint32", "select-uint64", "uint128-product", "bitreverse"],
+    ids=["select-uint32", "select-uint64", "uint128-product", "bitreverse", "sparse-slots"],
 )
 def test_scalar_kernel(dtype, build, expected):
     bits = dtype.itemsize * 8

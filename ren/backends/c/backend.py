@@ -7,7 +7,6 @@ from typing import Any
 from ren.backend import Backend
 from ren.backends.python import PythonAllocator
 from ren.ir.node import Node
-from ren.kernel import kernel_params
 from ren.random import ChaChaRng
 
 from .compiler import CCompiler
@@ -16,13 +15,12 @@ from .renderer import CRenderer
 
 @dataclass(frozen=True, slots=True)
 class CProgram:
-    """A compiled kernel called with pointers to the buffers at `slots`."""
+    """Call a compiled C function with buffer pointers in signature order."""
 
     func: Any
-    slots: tuple[int, ...]
 
-    def __call__(self, args: Sequence[Any]) -> None:
-        self.func(*(ctypes.addressof(ctypes.c_char.from_buffer(args[slot])) for slot in self.slots))
+    def __call__(self, args: Sequence[memoryview]) -> None:
+        self.func(*(ctypes.addressof(ctypes.c_char.from_buffer(buf)) for buf in args))
 
 
 class CBackend(Backend):
@@ -46,14 +44,13 @@ class CBackend(Backend):
     def finalize(self) -> None:
         return None
 
-    def make_kernel(self, ast: Node) -> CProgram:
-        if (program := self._make_kernel_cache.get(ast)) is None:
-            nodes = tuple(ast.toposort())
-            slots = tuple(p.arg.slot for p in kernel_params(nodes))
-            func = getattr(self.compiler.compile(self.renderer.render(nodes)), ast.arg.name)
-            func.argtypes = [ctypes.c_void_p] * len(slots)
+    def make_kernel(self, body: Node) -> CProgram:
+        if (program := self._make_kernel_cache.get(body)) is None:
+            sink, source = body.src
+            func = getattr(self.compiler.compile(source.arg), sink.arg.name)
+            func.argtypes = [ctypes.c_void_p] * len(body.arg.params)
             func.restype = None
-            program = self._make_kernel_cache[ast] = CProgram(func, slots)
+            program = self._make_kernel_cache[body] = CProgram(func)
         return program
 
     def set_default_rng(self, rng: ChaChaRng):
