@@ -1,8 +1,6 @@
-from collections.abc import Sequence
 from functools import partial
 
-from ren.backends import lowering
-from ren.backends.lowering import linear, specialized
+from ren.backends.lowering import program, specialized
 from ren.dtype import DType, dtypes
 from ren.engine.pattern import RuleSet, rules
 from ren.ir import Node, Op
@@ -37,22 +35,6 @@ def _validate_chacha_blocks(blocks: int) -> None:
         raise ValueError("Random operation exceeds the ChaCha20 block counter")
 
 
-def program(
-    filename: str,
-    name: str,
-    inputs: Sequence[Node],
-    *,
-    outs: tuple[int, ...],
-    threads: int = 0,
-    global_size: tuple[int, ...] = (),
-    local_size: tuple[int, ...] = (),
-    shared_mem: int = 0,
-) -> Node:
-    """Launch a kernel from one of the handwritten CUDA sources."""
-    source = load_kernel(filename)
-    return lowering.program(source, name, inputs, outs=outs, threads=threads, global_size=global_size, local_size=local_size, shared_mem=shared_mem)
-
-
 def _lower_ntt(kernel: Node, out: Node, node: Node, *, arch: str) -> Node:
     """Read the input in the first NTT phase and run later phases in place on the output."""
     tables = Tables(kernel.arg.device)
@@ -65,14 +47,15 @@ def _lower_ntt(kernel: Node, out: Node, node: Node, *, arch: str) -> Node:
     schedule = _build_radix8_ntt_schedule if use_radix8 else _build_merge_ntt_schedule
     n_power = _i32(ring.n.bit_length() - 1)
     ring_tables = (rt.ntt_psis_inv, rt.primes, rt.mont_p_inv, rt.n_inv) if inverse else (rt.ntt_psis, rt.primes, rt.mont_p_inv)
+    source = load_kernel("ntt.cu")
     calls = []
     for phase in schedule(ring, inverse=inverse):
         args = (src, out, *ring_tables, n_power, _i32(phase.logm), _i32(phase.outer_count))
         grid = (*phase.grid_xy, len(ring.moduli))
-        call = program("ntt.cu", phase.kernel_name, args, outs=(1,), global_size=grid, local_size=phase.block, shared_mem=phase.shared_bytes)
+        call = program(source, phase.kernel_name, args, outs=(1,), global_size=grid, local_size=phase.block, shared_mem=phase.shared_bytes)
         calls.append(call)
         src = out
-    return linear(*calls)
+    return Node.linear(*calls)
 
 
 def _lower_to_ring(kernel: Node, out: Node, node: Node) -> Node:
@@ -90,7 +73,7 @@ def _lower_to_ring(kernel: Node, out: Node, node: Node) -> Node:
         # ones with Montgomery tables.
         name = _tpl("ren_rns_prefix_extend", *name_args)
         args = (src, out, _u64(n), dst_rt.primes, dst_rt.mont_p_inv, bc.inv_src, bc.mi_r2_scaled, bc.prod_r2_scaled)
-        return linear(program("rns_ops.cu", name, args, outs=(1,), threads=n * num_dst))
+        return Node.linear(program(load_kernel("rns_ops.cu"), name, args, outs=(1,), threads=n * num_dst))
 
     # General base change may mix copied limbs and lifted limbs, so the
     # kernel receives both the shared-prime index map and the full CRT
@@ -99,7 +82,7 @@ def _lower_to_ring(kernel: Node, out: Node, node: Node) -> Node:
     name = _tpl("ren_base_change_coeff", *name_args)
     mont = (src_rt.primes, dst_rt.primes, src_rt.mont_p_inv, dst_rt.mont_p_inv)
     args = (src, out, _u64(n), *mont, bc.dst_src_indices, bc.inv_src, bc.mi_r2_scaled, bc.prod_r2_scaled)
-    return linear(program("base_change.cu", name, args, outs=(1,), threads=n))
+    return Node.linear(program(load_kernel("base_change.cu"), name, args, outs=(1,), threads=n))
 
 
 def _lower_random(kernel: Node, out: Node, node: Node) -> Node:
@@ -108,6 +91,7 @@ def _lower_random(kernel: Node, out: Node, node: Node) -> Node:
     key, stream_id = node.src
     rt = tables.ring(ring)
     n, num_primes = ring.n, len(ring.moduli)
+    source = load_kernel("rand.cu")
 
     def sampler_name(name: str, *dtypes_: DType) -> str:
         return _tpl(name, ring.dtype.name, *(dtype.name for dtype in dtypes_))
@@ -115,7 +99,7 @@ def _lower_random(kernel: Node, out: Node, node: Node) -> Node:
     if isinstance(node.arg, UniformModQ):
         _validate_chacha_blocks(n * num_primes)
         args = (out, key, rt.primes, stream_id, _u64(n), _u64(num_primes))
-        return linear(program("rand.cu", sampler_name("ren_random_uniform_mod_q"), args, outs=(0,), threads=n * num_primes))
+        return Node.linear(program(source, sampler_name("ren_random_uniform_mod_q"), args, outs=(0,), threads=n * num_primes))
 
     montgomery = (rt.primes, rt.mont_p_inv, rt.mont_r2)
     match node.arg:
@@ -128,7 +112,7 @@ def _lower_random(kernel: Node, out: Node, node: Node) -> Node:
             if combination is None:
                 _validate_chacha_blocks(n)
                 args = (out, key, *montgomery, stream_id, plan.base_sampler_table, _u64(n), _u64(num_primes))
-                return linear(program("rand.cu", sampler_name("ren_random_sample", sample_dtype), args, outs=(0,), threads=n))
+                return Node.linear(program(source, sampler_name("ren_random_sample", sample_dtype), args, outs=(0,), threads=n))
             _validate_chacha_blocks(n << (combination.size - 1))
             # The kernel uses warp shuffle to combine base samples, so it can't use more
             # than 2^5 threads per coefficient.  Each thread generates 2 base samples.
@@ -138,21 +122,21 @@ def _lower_random(kernel: Node, out: Node, node: Node) -> Node:
             block = (1 << (combination.size - 1), 1 << (8 - combination.size))
             args = (out, key, *montgomery, stream_id, plan.base_sampler_table, combination, _u64(n), _u64(num_primes), _u64(combination.size))
             name = sampler_name("ren_random_large_discrete_gaussian", sample_dtype)
-            return linear(program("rand.cu", name, args, outs=(0,), global_size=((n + block[1] - 1) // block[1],), local_size=block))
+            return Node.linear(program(source, name, args, outs=(0,), global_size=((n + block[1] - 1) // block[1],), local_size=block))
         case SparseTernary(h=h):
             _validate_chacha_blocks((h + 15) // 16)
             args = (out, key, *montgomery, stream_id, _u64(n), _u64(num_primes), _u64(h))
-            return linear(program("rand.cu", sampler_name("ren_random_sparse_ternary"), args, outs=(0,), global_size=(1,), local_size=(256,)))
+            return Node.linear(program(source, sampler_name("ren_random_sparse_ternary"), args, outs=(0,), global_size=(1,), local_size=(256,)))
         case Ternary():
             _validate_chacha_blocks(n)
             args = (out, key, *montgomery, stream_id, _u64(n), _u64(num_primes))
-            return linear(program("rand.cu", sampler_name("ren_random_ternary"), args, outs=(0,), threads=n))
+            return Node.linear(program(source, sampler_name("ren_random_ternary"), args, outs=(0,), threads=n))
         case UniformBounded(bound=bound):
             if bound >= 1 << 62:
                 raise ValueError("CUDA uniform bound must be less than 2^62")
             _validate_chacha_blocks(n)
             args = (out, key, *montgomery, stream_id, _u64(bound), _u64(n), _u64(num_primes))
-            return linear(program("rand.cu", sampler_name("ren_random_uniform_bounded"), args, outs=(0,), threads=n))
+            return Node.linear(program(source, sampler_name("ren_random_uniform_bounded"), args, outs=(0,), threads=n))
         case _:
             raise NotImplementedError(f"Unsupported distribution: {node.arg}")
 
@@ -172,7 +156,7 @@ def _lower_rescale(kernel: Node, out: Node, node: Node) -> Node:
         name = "ren_rescale_mixed"
         args += (rescale.added_prod_removed_mont, rescale.added_prod_dst_mont)
     name = _tpl(name, src_ring.dtype.name, f"{rescale.removed_src_indices.size}ULL", f"{len(dst_ring.moduli)}ULL")
-    return linear(program("rescale.cu", name, args, outs=(1,), threads=src_ring.n))
+    return Node.linear(program(load_kernel("rescale.cu"), name, args, outs=(1,), threads=src_ring.n))
 
 
 _base_rules = rules([

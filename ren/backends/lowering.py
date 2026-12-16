@@ -23,14 +23,9 @@ def program(
     return Node(Op.PROGRAM, src=(sink, Node(Op.SOURCE, arg=source)), arg=info).call(*inputs)
 
 
-def linear(*calls: Node) -> Node:
-    """Return the kernel launches in execution order."""
-    return Node(Op.LINEAR, src=calls)
-
-
 def specialized(op: Op | set[Op]) -> Pat:
     """Bind the output parameter for both direct and indexed stores."""
     return pat.kernel.sink(pat.out(Op.PARAM).unwrap(Op.INDEX).store(pat.node(op)))
 
 
-__all__ = ["linear", "program", "specialized"]
+__all__ = ["program", "specialized"]
