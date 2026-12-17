@@ -244,7 +244,7 @@ def test_replace_unchanged_returns_self():
 
 
 def _scalar(arg: int, dtype: DType = dtypes.uint64) -> Node:
-    return Node(Op.PARAM, dtype, arg=ParamArg(arg, 4, "python")).index(Node(Op.GIDX, dtypes.index, arg=4)).load()
+    return Node(Op.PARAM, dtype, arg=ParamArg(arg, 4, "python")).index(Node.gidx(4)).load()
 
 
 def test_comparisons_build_bool_nodes():

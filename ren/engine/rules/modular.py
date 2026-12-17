@@ -43,12 +43,12 @@ def mont_mul(a: Node, b: Node, p: Node, p_inv: Node) -> Node:
 def lower_modular(nodes: Sequence[Node]) -> Node:
     ring = nodes[-1].arg.ring
     lowered: dict[Node, Node] = {}
-    idx = Node(Op.GIDX, dtypes.index) >> (ring.n.bit_length() - 1)
+    limb = Node.gidx(ring.storage_size) >> (ring.n.bit_length() - 1)
 
     def table(values: tuple[int, ...]) -> Node:
         if len(set(values)) == 1:
             return Node.const(values[0], ring.dtype)
-        return Node(Op.CONST_ARRAY, ring.dtype, arg=values).index(idx).load()
+        return Node(Op.CONST_ARRAY, ring.dtype, arg=values).index(limb).load()
 
     p = table(ring.moduli)
     contexts = tuple(context(ring.dtype, q) for q in ring.moduli)

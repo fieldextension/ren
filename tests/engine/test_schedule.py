@@ -29,9 +29,9 @@ from tests.utils import call_op, large_prime_ring, schedule_for
     ],
 )
 def test_lower_wide_rejects_unsupported_ops(build, message):
-    a = Node(Op.PARAM, dtypes.uint64, arg=ParamArg(1, 4, "python")).index(Node(Op.GIDX, dtypes.index)).load().cast(dtypes.uint128)
-    out = Node(Op.PARAM, dtypes.uint64, arg=ParamArg(0, 4, "python")).index(Node(Op.GIDX, dtypes.index))
-    info = KernelInfo("python", large_prime_ring(4)[:1], Domain.NTT)
+    a = Node(Op.PARAM, dtypes.uint64, arg=ParamArg(1, 4, "python")).index(Node.gidx(4)).load().cast(dtypes.uint128)
+    out = Node(Op.PARAM, dtypes.uint64, arg=ParamArg(0, 4, "python")).index(Node.gidx(4))
+    info = KernelInfo("python")
     with pytest.raises(NotImplementedError, match=message):
         lower_kernel(Node.sink(out.store(build(a).cast(dtypes.uint64))).replace(arg=info), PythonRenderer.supported_dtypes)
 
@@ -916,9 +916,10 @@ def test_indexify_view_over_lowered_constant(dom):
     """Ring lowering keeps the constant's domain marker for quotient-view indexing."""
     ring = large_prime_ring(8)
     constant = Node.const(7).as_ring(ring, dom)
-    lowered = rewrite(constant, lower_ring(analyze_ring_lowering(constant)), bottom_up=True)
+    idx = Node.gidx(ring[2:4].storage_size)
+    lowered = rewrite(constant, lower_ring(analyze_ring_lowering(constant), idx), bottom_up=True)
     view = lowered.to_ring(ring[2:4])
-    indexed = rewrite(view, indexify)
+    indexed = rewrite(view, indexify(idx))
     assert indexed.ring == ring[2:4]
     assert indexed.domain is dom
     assert all(n.op is not Op.TO_RING for n in indexed.toposort())
@@ -929,7 +930,7 @@ def test_indexify_view_over_lowered_constant(dom):
 def test_kernel_rejects_invalid_store_structure(specialized, case):
     ring = large_prime_ring(8)[:1]
     output, source = [Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "python")) for i in range(2)]
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(ring.storage_size)
     value = Node(Op.NTT, ring.dtype, src=(source,)) if specialized else source.index(idx).load()
     stores = {
         "empty": (),
@@ -981,7 +982,6 @@ def test_kernel_rejects_invalid_specialized_operation(build):
         lower_kernel(ast, PythonRenderer.supported_dtypes)
 
 
-@pytest.mark.parametrize("indexed", [False, True])
 @pytest.mark.parametrize(
     "src, input_size, output_size, message",
     [
@@ -991,13 +991,12 @@ def test_kernel_rejects_invalid_specialized_operation(build):
         (RingSpec(2, (17,), dtypes.uint32), 2, 1, "TO_RING output size"),
     ],
 )
-def test_kernel_rejects_incompatible_to_ring_parameters(src, input_size, output_size, message, indexed):
+def test_kernel_rejects_incompatible_to_ring_parameters(src, input_size, output_size, message):
     dst = RingSpec(2, (97,), dtypes.uint32)
     source = Node(Op.PARAM, dst.dtype, arg=ParamArg(1, input_size, "python"))
     output = Node(Op.PARAM, dst.dtype, arg=ParamArg(0, output_size, "python"))
-    target = output.index(Node(Op.GIDX, dtypes.index)) if indexed else output
     value = Node(Op.TO_RING, dst.dtype, src=(source,), arg=ToRingArg(dst))
-    ast = Node.sink(target.store(value)).replace(arg=KernelInfo("python", src, Domain.COEFF))
+    ast = Node.sink(output.store(value)).replace(arg=KernelInfo("python", src, Domain.COEFF))
     with pytest.raises(ValueError, match=message):
         spec.validate_kernel(tuple(ast.toposort()))
 
@@ -1005,7 +1004,7 @@ def test_kernel_rejects_incompatible_to_ring_parameters(src, input_size, output_
 def test_generated_spec_rejects_sink_as_index():
     ring = large_prime_ring(8)[:1]
     output, source = [Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "python")) for i in range(2)]
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(ring.storage_size)
     invalid_index = Node(Op.SINK, dtypes.index, src=(idx,))
     ast = Node.sink(output.index(invalid_index).store(source.index(idx).load())).replace(arg=KernelInfo("python", ring, Domain.NTT))
     with pytest.raises(ValueError, match="Invalid IR node"):
@@ -1015,7 +1014,7 @@ def test_generated_spec_rejects_sink_as_index():
 def test_generated_kernel_requires_indexed_store():
     ring = large_prime_ring(8)[:1]
     output, source = [Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "python")) for i in range(2)]
-    value = source.index(Node(Op.GIDX, dtypes.index)).load()
+    value = source.index(Node.gidx(ring.storage_size)).load()
     ast = Node.sink(output.store(value)).replace(arg=KernelInfo("python", ring, Domain.NTT))
     with pytest.raises(ValueError, match="Invalid IR node: Op.STORE"):
         lower_kernel(ast, PythonRenderer.supported_dtypes)
@@ -1023,7 +1022,7 @@ def test_generated_kernel_requires_indexed_store():
 
 def test_kernel_rejects_conflicting_parameter_definitions():
     ring = large_prime_ring(128, dtypes.uint32)[:1]
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(ring.storage_size)
     output = Node(Op.PARAM, ring.dtype, arg=ParamArg(0, ring.storage_size, "python"))
     inputs = [Node(Op.PARAM, ring.dtype, arg=ParamArg(1, size, "python")).index(idx).load() for size in (ring.storage_size, ring.storage_size * 2)]
     ast = Node(Op.SINK, src=(output.index(idx).store(inputs[0] + inputs[1]),), arg=KernelInfo("python", ring, Domain.NTT))
@@ -1053,7 +1052,7 @@ def test_execution_uses_bound_outputs_without_return_values(device, op):
         # Slot 1 has no execution binding. Only slots 0 and 2 belong to this kernel.
         inputs = (src, Node.param(99, src), out)
         target, operand = Node.param(2, out), Node.param(0, src)
-        idx = Node(Op.GIDX, dtypes.index)
+        idx = Node.gidx(ring.storage_size)
         store = target.index(idx).store(operand.index(idx).load())
         ast = Node(Op.SINK, src=(store,), arg=KernelInfo(device, ring, Domain.NTT))
     else:

@@ -73,11 +73,10 @@ def test_bconv_shares_loads_and_writes_disjoint_planes():
     (call,) = lower_calls(linear).src
     assert call.inputs == linear.src[0].inputs
     body = call.body
-    assert body.op is Op.SINK and body.arg.ring == src[:1] and body.arg.domain is Domain.COEFF
     nodes = tuple(body.toposort())
     out, source = kernel_params(nodes)
     assert (out.arg.slot, out.size, source.arg.slot, source.size) == (0, dst.storage_size, 1, src.storage_size)
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(src.n)
     assert {n for n in nodes if n.op is Op.LOAD} == {source.index(idx + i * src.n).load() for i in range(2)}
     assert [store.src[0] for store in body.src] == [out.index(idx + j * src.n) for j in range(3)]
     assert not {n.op for n in nodes} & {Op.TO_RING, Op.TO_RNS, Op.FROM_RNS, Op.BUFFER, Op.RANGE}

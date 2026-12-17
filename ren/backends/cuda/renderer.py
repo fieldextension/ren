@@ -1,6 +1,7 @@
 from ren.dtype import dtypes
 from ren.engine.pattern import pat, rules
 from ren.ir import Op
+from ren.ir.call import iteration_size
 from ren.ir.node import Node
 from ren.renderer.cstyle import CStyleRenderer, cstyle_rules
 
@@ -29,7 +30,7 @@ class CUDARenderer(CStyleRenderer):
             arrays,
             f'extern "C" __global__ void {sink.arg.name}({params}) {{',
             f"  unsigned long long idx = {_THREAD_IDX_1D};",
-            f"  if (idx >= {sink.arg.ring.storage_size}ULL) return;",
+            f"  if (idx >= {iteration_size(nodes)}ULL) return;",
             *(f"  {line}" for line in lines),
             "}\n",
         ])

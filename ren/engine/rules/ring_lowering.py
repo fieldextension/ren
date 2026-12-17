@@ -1,6 +1,5 @@
 from dataclasses import dataclass
 
-from ren.dtype import dtypes
 from ren.engine.pattern import RuleSet, pat, rules
 from ren.ir import Op
 from ren.ir.op import GroupOp
@@ -71,7 +70,7 @@ def analyze_ring_lowering(root: Node) -> RingLoweringAnalysis:
     return RingLoweringAnalysis(overflow_add_reduce_edges=frozenset(overflow_add_reduce_edges))
 
 
-def _lower_const_poly(n: Node, c: Node) -> Node | None:
+def _lower_const_poly(n: Node, c: Node, idx: Node) -> Node | None:
     """Lower ring-constant polynomial semantics to explicit indexing ops.
 
     A scalar CONST inside a ring has polynomial meaning that depends on domain:
@@ -97,7 +96,6 @@ def _lower_const_poly(n: Node, c: Node) -> Node | None:
     if dom is Domain.NTT:
         lowered = reduced
     elif dom is Domain.COEFF:
-        idx = Node(Op.GIDX, dtypes.index)
         coeff_idx = idx & (ring.n - 1)
         zero = Node.const(0).mod_reduce(ring)
         lowered = coeff_idx.eq(0).where(reduced, zero)
@@ -108,7 +106,7 @@ def _lower_const_poly(n: Node, c: Node) -> Node | None:
     return lowered.as_ring(ring, dom)
 
 
-def lower_ring(analysis: RingLoweringAnalysis) -> RuleSet:
+def lower_ring(analysis: RingLoweringAnalysis, idx: Node) -> RuleSet:
     """Expand polynomial constants and insert required modular reductions.
 
     Run with bottom_up=True so multiplication consumes scalar factors before
@@ -183,6 +181,6 @@ def lower_ring(analysis: RingLoweringAnalysis) -> RuleSet:
             pat.n(Op.MUL, [pat.x, pat.c(Op.AS_RING, pat(Op.CONST))]),
             lambda n, x, c: n.replace(src=(x, c.src[0].mod_reduce(c.ring))),
         ),
-        (pat.n(Op.AS_RING, pat.c(Op.CONST)), _lower_const_poly),
+        (pat.n(Op.AS_RING, pat.c(Op.CONST)), lambda n, c: _lower_const_poly(n, c, idx)),
         (pat.n(), lower_node),
     ])

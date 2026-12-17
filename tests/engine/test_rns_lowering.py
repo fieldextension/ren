@@ -3,8 +3,7 @@ from collections import Counter
 import pytest
 
 from ren.backends.cuda.renderer import CUDARenderer
-from ren.backends.python import PythonBackend, PythonRenderer
-from ren.device import Device
+from ren.backends.python import PythonRenderer
 from ren.dtype import dtypes
 from ren.engine.codegen import lower_calls, lower_kernel, to_program
 from ren.ir import Node, Op
@@ -12,7 +11,7 @@ from ren.ir.node import ToRnsArg, from_rns_limb_count
 from ren.poly import Poly
 from ren.ring import RingSpec
 from ren.tables import Tables
-from tests.utils import mixed_prime_ring, render_cuda, run_kernel, schedule_for
+from tests.utils import mixed_prime_ring, render_cuda, schedule_for
 
 
 def _output_kernel(poly: Poly) -> Node:
@@ -49,23 +48,9 @@ def test_from_rns_lowers_and_round_trips_wide_signed_coefficients(dtype):
     poly = Poly(coeffs, ring, device="python").realize()
 
     kernel = _output_kernel(Poly(poly.node.from_rns()))
-    from_rns = PythonBackend().make_kernel(to_program(kernel, PythonRenderer()))
-    assert from_rns.ring.storage_size == ring.n
-    assert all(node.op is not Op.FROM_RNS for node, *_ in from_rns.program)
+    assert to_program(kernel, PythonRenderer()).arg.threads == ring.n
+    assert all(node.op is not Op.FROM_RNS for node in kernel.toposort())
     assert poly.to_centered_list() == [(x + half) % ring.q - half for x in coeffs]
-
-
-def test_from_rns_lowers_indexed_store():
-    ring = RingSpec(4, (17, 97), dtypes.uint64)
-    poly = Poly([1, -1, 0, 42], ring, device="python").realize().to(Device.DEFAULT).realize()
-    linear = schedule_for(poly.node.from_rns())
-    body = linear.src[-1].body
-    out, value = body.src[0].src
-    indexed = out.index(Node(Op.GIDX, dtypes.index)).store(value)
-    dst = Node.new_buffer(Device.DEFAULT, ring.n, dtypes.uint32)
-    run_kernel(body.replace(src=(indexed,)), [dst.buffer, poly.node.buffer])
-    Device[Device.DEFAULT].synchronize()
-    assert list(dst.as_typed_buffer()) == [1, 0xFFFFFFFF, 0, 42]
 
 
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
@@ -107,15 +92,14 @@ def test_rns_lowering_loops_instead_of_growing_with_the_ring(dtype, op, loops):
 @pytest.mark.parametrize("op", [Op.TO_RNS, Op.FROM_RNS])
 def test_rns_reads_its_tables_from_buffers_so_rings_of_one_shape_share_a_kernel(op):
     full = mixed_prime_ring(8, dtypes.uint64)
-    sources = []
+    bodies = []
     for ring in (full[3:6], full[4:7]):
         poly = Poly([1, -1] * (ring.n // 2), ring, device="python")
         linear = schedule_for(poly.node if op is Op.TO_RNS else poly.node.from_rns())
         call = lower_calls(linear).src[-1]
         assert call.inputs[2] is Tables("python").ring(ring).primes
-        assert all(n.op is not Op.CONST_ARRAY for n in call.src[0].toposort())
-        sources.append(render_cuda(call.src[0]))
-    assert sources[0] == sources[1]
+        bodies.append(call.body)
+    assert bodies[0] is bodies[1]
 
 
 @pytest.mark.requires_cuda

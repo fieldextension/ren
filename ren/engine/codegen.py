@@ -6,7 +6,7 @@ from ren.dtype import DType, dtypes
 from ren.engine import rules
 from ren.engine.pattern import rewrite
 from ren.ir import Node, Op, spec
-from ren.ir.call import get_output_slots, kernel_params, linearize
+from ren.ir.call import get_output_slots, iteration_size, kernel_params, linearize
 from ren.ir.node import ProgramInfo
 
 
@@ -43,7 +43,7 @@ def _compile_kernel(body: Node, renderer: Renderer) -> Node:
     sink = lower_kernel(body, renderer.supported_dtypes)
     nodes = linearize(sink)
     params = kernel_params(nodes)
-    info = ProgramInfo(params, get_output_slots(sink), threads=sink.arg.ring.storage_size)
+    info = ProgramInfo(params, get_output_slots(sink), threads=iteration_size(nodes))
     ordered = (*params, *(n for n in nodes if n.op is not Op.PARAM))
     source = renderer.render(ordered)
     return Node(Op.PROGRAM, src=(sink,) if source is None else (sink, Node(Op.SOURCE, arg=source)), arg=info)

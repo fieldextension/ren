@@ -10,10 +10,10 @@ from tests.utils import eval_scalar, mixed_prime_ring
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
 def test_modular_constant_preserves_cast_chain(dtype):
     value = -(1 << 200) + (1 << 64) + 7
-    p = mixed_prime_ring(128, dtype)[:1].q
+    ring = mixed_prime_ring(128, dtype)[:1]
     constant = Node.const(value).cast(dtypes.uint32).cast(dtype)
-    expected = (value % (1 << 32)) * pow(2, dtype.itemsize * 8, p) % p
-    assert eval_scalar(lambda x: x + constant.mod_reduce(None), [[0] * 128], dtype) == [expected] * 128
+    expected = (value % (1 << 32)) * pow(2, dtype.itemsize * 8, ring.q) % ring.q
+    assert eval_scalar(lambda x: x + constant.mod_reduce(None), [[0] * 128], dtype, ring=ring) == [expected] * 128
 
 
 @pytest.mark.parametrize("dtype,q", [(dtypes.uint32, 2147483647), (dtypes.uint64, 9223372036854775783)])

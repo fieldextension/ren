@@ -28,7 +28,7 @@ from tests.utils import _ring, render_cuda
 def test_generated_kernel_name_is_stable():
     """A domain-only difference must not churn the symbol name or rendered source."""
     ring = _ring(8, [60, 60])  # uint64
-    gidx = Node(Op.GIDX, dtypes.index)
+    gidx = Node.gidx(ring.storage_size)
     in_slot = Node(Op.PARAM, ring.dtype, arg=ParamArg(0, ring.storage_size, "cuda:0"))
     out_slot = Node(Op.PARAM, ring.dtype, arg=ParamArg(1, ring.storage_size, "cuda:0"))
     load = in_slot.index(gidx).load()

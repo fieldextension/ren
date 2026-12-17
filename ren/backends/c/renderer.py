@@ -1,6 +1,7 @@
 from ren.dtype import dtypes
 from ren.engine.pattern import pat, rules
 from ren.ir import Op
+from ren.ir.call import iteration_size
 from ren.ir.node import Node
 from ren.renderer.cstyle import CStyleRenderer, cstyle_rules
 
@@ -33,7 +34,7 @@ class CRenderer(CStyleRenderer):
             _PRELUDE,
             *(f"static const {decl}" for decl in tables),
             f"void {sink.arg.name}({params}) {{",
-            f"  for (unsigned long long idx = 0; idx < {sink.arg.ring.storage_size}ULL; idx++) {{",
+            f"  for (unsigned long long idx = 0; idx < {iteration_size(nodes)}ULL; idx++) {{",
             *(f"    {line}" for line in lines),
             "  }",
             "}\n",

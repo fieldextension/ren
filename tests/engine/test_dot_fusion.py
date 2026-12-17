@@ -19,7 +19,7 @@ from tests.utils import render_cuda, large_prime_ring, schedule_for
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
 def test_dot_steps_preserves_prefixes(dtype):
     ring = large_prime_ring(128, dtype)[:3]
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(ring.storage_size)
     loads = [Node(Op.PARAM, dtype, arg=ParamArg(i, ring.storage_size, "cuda:0")).index(idx).load() for i in range(5)]
     p0, p1, p2, p3 = [(loads[0] * x).mod_reduce(None) for x in loads[1:]]
     first = (p0 + p1).mod_reduce(None)
@@ -40,7 +40,7 @@ def test_dot_steps_preserves_prefixes(dtype):
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
 def test_dot_steps_rejects_unsupported_ops(dtype):
     ring = large_prime_ring(128, dtype)[:3]
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(ring.storage_size)
     slots = [Node(Op.PARAM, dtype, arg=ParamArg(i, ring.storage_size, "cuda:0")) for i in range(5)]
     loads = [s.index(idx).load() for s in slots]
     p0, p1 = [(loads[0] * x).mod_reduce(None) for x in loads[1:3]]
@@ -58,7 +58,7 @@ def test_dot_fusion_requires_compatible_indices(offsets, target_offset, fused, s
     inputs = [Node.new_buffer("cuda:0", 3 * ring.n, ring.dtype) for _ in range(3)]
     outputs = [Node.new_buffer("cuda:0", ring.storage_size, ring.dtype) for _ in range(2)]
     target, *params = [Node.param(i, buf) for i, buf in enumerate((outputs[0], *inputs))]
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(ring.storage_size)
     loads = [param.index(idx + offset if offset else idx).load() for param, offset in zip(params, (offsets[0], offsets[1], offsets[1]))]
     value = ((loads[0] * loads[1]).mod_reduce(None) + (loads[0] * loads[2]).mod_reduce(None)).mod_reduce(None)
     if scaled:
@@ -145,7 +145,7 @@ def test_dot_fusion_recognizes_repeated_body_once(monkeypatch):
     ring = large_prime_ring(128)[:3]
     bufs = [Node.new_buffer("cuda:0", ring.storage_size, ring.dtype) for _ in range(5)]
     target, *inputs = [Node.param(i, buf) for i, buf in enumerate(bufs[:4])]
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(ring.storage_size)
     x, a, b = [param.index(idx).load() for param in inputs]
     value = ((x * a).mod_reduce(None) + (x * b).mod_reduce(None)).mod_reduce(None)
     body = Node.sink(target.index(idx).store(value)).replace(arg=KernelInfo("cuda:0", ring, Domain.NTT))
@@ -153,7 +153,7 @@ def test_dot_fusion_recognizes_repeated_body_once(monkeypatch):
 
     fusion_module = import_module("ren.engine.rules.dot_fusion")
     original = type(fusion_module._operands).match
-    budget = len(value.toposort(gate=lambda n: n.op not in {Op.INDEX, Op.DEVICE}))
+    budget = len(value.toposort(gate=lambda n: n.op is not Op.INDEX))
     calls = 0
 
     def bounded(self, node):
@@ -169,7 +169,7 @@ def test_dot_fusion_recognizes_repeated_body_once(monkeypatch):
 
 def test_dot_steps_visits_shared_dag_once(monkeypatch):
     ring = large_prime_ring(128)[:3]
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(ring.storage_size)
     loads = [Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "cuda:0")).index(idx).load() for i in range(4)]
     p, q, value = [(loads[0] * x).mod_reduce(None) for x in loads[1:]]
     for _ in range(16):
@@ -206,7 +206,7 @@ def test_dot_steps_visits_shared_dag_once(monkeypatch):
 )
 def test_dot_body_reuses_indirectly_shared_loads(dtype, rows):
     ring = large_prime_ring(128, dtype)[:3]
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(ring.storage_size)
     params = [Node(Op.PARAM, dtype, arg=ParamArg(i, ring.storage_size, "cuda:0")) for i in range(len(rows) + 8)]
     loads = [param.index(idx).load() for param in params[len(rows) :]]
     values = []
@@ -311,7 +311,7 @@ def test_dot_fusion_keeps_all_dependencies_of_shared_input():
     shared = x.base.as_extern(bindings.index(x.base))
     kernels = [n for n in root.toposort() if n.op is Op.CALL]
     assert len(kernels) == 2
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(ring.storage_size)
     target, source = (Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "cuda:0")) for i in range(2))
     copy_body = Node(Op.SINK, src=(target.index(idx).store(source.index(idx).load()),), arg=kernels[0].src[0].arg)
     markers = [Node(Op.CALL, src=(copy_body, fresh().base, shared)) for _ in kernels]

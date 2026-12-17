@@ -22,7 +22,7 @@ def test_lower_kernel_folds_table_lookup(supported):
     table = Node(Op.CONST_ARRAY, ring.dtype, arg=(17, 97))
     output = Node(Op.PARAM, ring.dtype, arg=ParamArg(0, ring.storage_size, "python"))
     value = table.index(Node.const(1, dtypes.index)).load()
-    ast = Node.sink(output.index(Node(Op.GIDX, dtypes.index)).store(value)).replace(arg=KernelInfo("python", ring, Domain.NTT))
+    ast = Node.sink(output.index(Node.gidx(ring.storage_size)).store(value)).replace(arg=KernelInfo("python", ring, Domain.NTT))
     assert lower_kernel(ast, supported).src[0].src[1] is Node.const(97, ring.dtype)
 
 
@@ -48,9 +48,10 @@ def test_wide_scalar_support_does_not_allow_wide_buffers(specialized):
     ring = mixed_prime_ring(128, dtypes.uint64)[:1]
     source = Node(Op.PARAM, dtypes.uint128, arg=ParamArg(1, ring.storage_size, "cuda:0"))
     output = Node(Op.PARAM, ring.dtype, arg=ParamArg(0, ring.storage_size, "cuda:0"))
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(ring.storage_size)
     value = Node(Op.NTT, ring.dtype, src=(source,)) if specialized else source.index(idx).load().cast(ring.dtype)
-    ast = Node.sink(output.index(idx).store(value)).replace(arg=KernelInfo("cuda:0", ring, Domain.NTT))
+    target = output if specialized else output.index(idx)
+    ast = Node.sink(target.store(value)).replace(arg=KernelInfo("cuda:0", ring, Domain.NTT))
     with pytest.raises(ValueError, match=r"Invalid IR node: Op\.PARAM \(uint128\)"):
         lower_kernel(ast, CUDARenderer.supported_dtypes)
 
@@ -59,7 +60,7 @@ def test_wide_scalar_support_does_not_allow_wide_buffers(specialized):
 def test_modular_lowering_executes_mixed_prime_arithmetic(dtype):
     ring = mixed_prime_ring(128, dtype)[:3]
     device = Device.DEFAULT
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(ring.storage_size)
     slots = [Node(Op.PARAM, dtype, arg=ParamArg(i, ring.storage_size, device)) for i in range(6)]
     a, b = (slot.index(idx).load() for slot in slots[-2:])
     values = [(a + b).mod_reduce(None), (a - b).mod_reduce(None), (a * b).mod_reduce(None), (-a).mod_reduce(None)]
