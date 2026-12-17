@@ -136,8 +136,8 @@ def stream_wait_event(stream: int, event: int, flags: int = 0) -> None:
     _check(_drv.cuStreamWaitEvent(stream, event, flags))
 
 
-def event_create(flags: int = 0) -> int:
-    return _check(_drv.cuEventCreate(flags))
+def event_create() -> int:
+    return _check(_drv.cuEventCreate(_drv.CUevent_flags.CU_EVENT_DISABLE_TIMING))
 
 
 def event_destroy(event: int) -> None:

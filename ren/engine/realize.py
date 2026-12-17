@@ -46,11 +46,6 @@ def call_args(call: Node, get_buffer: Callable[[Node], Buffer]) -> list[Any]:
     return [resolve_scalar(src) if param.is_scalar_param else get_buffer(src).ensure_allocated()._buf for param, src in program_bindings(call)]
 
 
-def copy_buffers(call: Node, bindings: Sequence[Buffer]) -> tuple[Buffer, Buffer]:
-    dst, src = call_buffers(call, bindings)
-    return dst.ensure_allocated(), src.ensure_allocated()
-
-
 def resolve_scalar(node: Node) -> int:
     if node.op in {Op.CONST, Op.CAST} and (value := node.const_val) is not None:
         return value
@@ -116,12 +111,7 @@ def make_graph(linear: Node, bindings: list[Buffer]) -> GraphRunner | None:
             print(f"graph runner: rejected, multi-device {devices}")
         return None
     graph = Device[devices.pop()].graph
-    try:
-        return graph(linear, bindings) if graph is not None else None
-    except (ValueError, RuntimeError) as exc:
-        if DEBUG >= 1:
-            print(f"graph runner: rejected, {exc}")
-        return None
+    return graph(linear, bindings) if graph is not None else None
 
 
 def run_call(call: Node, bindings: Sequence[Buffer] = ()) -> None:

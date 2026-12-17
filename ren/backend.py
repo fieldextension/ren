@@ -19,12 +19,12 @@ class Renderer(Hashable, Protocol):
 
 
 class GraphRunner(Protocol):
-    """Protocol for backend-specific runners over execution DAGs."""
+    """A backend graph that can be replayed with new buffer bindings."""
 
     def __init__(self, linear: Node, bindings: list[Buffer]): ...
 
     def __call__(self, bindings: list[Buffer]) -> None:
-        """Execute the captured graph/queue schedule."""
+        """Execute the captured graph."""
         ...
 
     def close(self) -> None:

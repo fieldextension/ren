@@ -79,7 +79,7 @@ def test_compile_loads_the_module_into_its_own_context(multi_gpu):
     assert func != other_func
 
     cuda.ctx_set_current(backend.context)
-    cuda.launch_kernel(func, (1,), (1,), [], backend.compute_queue.stream)
+    cuda.launch_kernel(func, (1,), (1,), [], backend.stream)
     backend.synchronize()
 
 

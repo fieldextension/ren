@@ -70,8 +70,7 @@ NVTX = ContextVar("NVTX", 0)
 # Emit source line-number info in compiled kernels (NVRTC --generate-line-info).
 # 1 = enabled, 0 = disabled (default).
 LINEINFO = ContextVar("LINEINFO", 0)
-# CUDA graph runner: 1 = enabled (default), 0 = disabled (queue fallback).
-# Set GRAPH=0 to debug graph-related issues by forcing queue-based execution.
+# Set GRAPH=0 to replay JIT calls in order without building a CUDA graph.
 GRAPH = ContextVar("GRAPH", 1)
 # Maximum pointwise dot outputs per CUDA register tile; 0 disables fusion.
 DOT_TILE = ContextVar("DOT_TILE", 16)

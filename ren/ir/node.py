@@ -470,6 +470,16 @@ class Node(ScalarMixin, metaclass=CacheMeta):
         """Create a view. ``offset`` counts source elements and ``size`` counts result elements."""
         return Node(Op.BUFFER_VIEW, dtype or self.dtype, (self,), (size, offset))
 
+    @property
+    def buffer_view(self) -> tuple[Node, int]:
+        """Return the storage and byte offset of a scheduled operand."""
+        node, offset = self.base, 0
+        while node.op is Op.BUFFER_VIEW:
+            src = node.src[0]
+            offset += node.arg[1] * src.dtype.itemsize
+            node = src.base
+        return node, offset
+
     def bind_view(self, src: Buffer) -> Buffer:
         size, offset = self.arg
         return src.view(size * self.dtype.itemsize, offset * self.src[0].dtype.itemsize)

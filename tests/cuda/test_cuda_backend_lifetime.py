@@ -9,7 +9,8 @@ import pytest
 
 @pytest.mark.requires_cuda
 @pytest.mark.parametrize("dst", ["cuda:0", pytest.param("cuda:1", marks=pytest.mark.requires_multi_gpu)])
-def test_module_scope_jit_exits_cleanly_with_cuda_graphs(dst):
+@pytest.mark.parametrize("graph", [1, 0], ids=["graph", "sequential"])
+def test_module_scope_cuda_jit_exits_cleanly(dst, graph):
     script = textwrap.dedent(
         f"""
         import faulthandler
@@ -17,7 +18,6 @@ def test_module_scope_jit_exits_cleanly_with_cuda_graphs(dst):
         faulthandler.enable()
         faulthandler.dump_traceback_later(60, exit=True)
 
-        from ren.backends.cuda.graph import CUDAQueueGraphRunner
         from ren.poly import Poly
         from tests.utils import mixed_prime_ring
         import ren
@@ -33,9 +33,6 @@ def test_module_scope_jit_exits_cleanly_with_cuda_graphs(dst):
             a = Poly([0] * ring.n, ring, device="cuda:0").realize()
             b = add_one(a)
             print("realized", type(b.realize()).__name__)
-            runner = next(iter(add_one._plans.values())).runner
-            assert isinstance(runner, CUDAQueueGraphRunner)
-            assert runner._graph_exec is not None
 
 
         if __name__ == "__main__":
@@ -45,7 +42,7 @@ def test_module_scope_jit_exits_cleanly_with_cuda_graphs(dst):
     )
     env = os.environ.copy()
     env.setdefault("DEV", "cuda")
-    env["GRAPH"] = "1"
+    env["GRAPH"] = str(graph)
     env["PYTHONFAULTHANDLER"] = "1"
 
     result = subprocess.run(

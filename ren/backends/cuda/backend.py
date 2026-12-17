@@ -16,9 +16,8 @@ from ren.random import ChaChaRng
 from . import api as cuda, lowering
 from .allocator import CUDAAllocator
 from .compiler import CUDACompiler
-from .graph import CUDAQueueGraphRunner
+from .graph import CUDAGraphRunner
 from .kernels import get_headers
-from .queue import ComputeQueue, CopyQueue, Signal
 from .renderer import CUDARenderer
 
 
@@ -43,16 +42,16 @@ class CUDAProgram:
     def __call__(self, values: Sequence[int]) -> None:
         args = self.args(values)
         cuda.ctx_set_current(self.backend.context)
-        self.backend.compute_queue.launch(self.func, self.grid, self.block, args, self.shared_mem)
+        cuda.launch_kernel(self.func, self.grid, self.block, args, self.backend.stream, self.shared_mem)
 
 
 class CUDABackend(Backend):
     renderer = CUDARenderer()
     arch: str
     device: str
-    graph = CUDAQueueGraphRunner
+    graph = CUDAGraphRunner
     _all_backends: ClassVar[list[CUDABackend]] = []
-    _graphs: ClassVar[weakref.WeakSet[CUDAQueueGraphRunner]] = weakref.WeakSet()
+    _graphs: ClassVar[weakref.WeakSet[CUDAGraphRunner]] = weakref.WeakSet()
 
     def __init__(self, device: str):
         device_id = int(device.split(":")[1]) if ":" in device else 0
@@ -81,14 +80,8 @@ class CUDABackend(Backend):
 
         CUDABackend._all_backends.append(self)
 
-        # Keep compute and copy on separate queues and use one signal per queue
-        # for cross-queue waits. That preserves overlap without introducing a
-        # full graph dependency tracker here.
-        self.compute_queue = ComputeQueue()
-        self.copy_queue = CopyQueue()
-        self._copy_signal = Signal()
-        self._compute_signal = Signal()
-
+        self.stream = cuda.stream_create()
+        self._peer_event = cuda.event_create()
         self.sm_count = cuda.device_get_sm_count(device_id)
         self._allocator = CUDAAllocator(self)
         self.call_lowering = lowering.call_lowering(self.arch)
@@ -140,10 +133,16 @@ class CUDABackend(Backend):
             print(f"occupancy: block={block} smem={shared_mem_bytes}")
         return block
 
+    def wait_for(self, other: CUDABackend) -> None:
+        """Order this device's next operation after the work already submitted to the peer."""
+        cuda.ctx_set_current(other.context)
+        cuda.event_record(other._peer_event, other.stream)
+        cuda.ctx_set_current(self.context)
+        cuda.stream_wait_event(self.stream, other._peer_event)
+
     def synchronize(self) -> None:
         cuda.ctx_set_current(self.context)
-        self.compute_queue.synchronize()
-        self.copy_queue.synchronize()
+        cuda.stream_synchronize(self.stream)
 
     def finalize(self) -> None:
         # Peer copies can use both contexts. Close all graphs before releasing either one.
@@ -153,12 +152,8 @@ class CUDABackend(Backend):
             self.synchronize()
             self.allocator.free_cache()
             self.allocator.free_staging()
-            # Close queue-owned handles before releasing the device's primary
-            # context reference.
-            self._copy_signal.close()
-            self._compute_signal.close()
-            self.compute_queue.close()
-            self.copy_queue.close()
+            cuda.event_destroy(self._peer_event)
+            cuda.stream_destroy(self.stream)
             cuda.primary_ctx_release(self.cu_device)
         except Exception:
             pass
