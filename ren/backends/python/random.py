@@ -6,13 +6,13 @@ import ren.montgomery as mont
 from ren.polydist import DiscreteGaussian, PolyDist, SparseTernary, Ternary, UniformBounded, UniformModQ
 from ren.ring import RingSpec
 from ren.rns import _encoded_rns_coeffs
-from ren.tables import DistTables, TreeNodeEncoder
+from ren import tables
 
 
 _CHACHA_BLOCK_LIMIT = 1 << 32
 
 
-def rand(dist: PolyDist, ring: RingSpec, *, key: bytes, stream_id: int, tables: DistTables) -> np.ndarray:
+def rand(dist: PolyDist, ring: RingSpec, *, key: bytes, stream_id: int) -> np.ndarray:
     if dist.n != ring.n:
         raise ValueError(f"Ring degree mismatch: {ring.n} != {dist.n}")
     match dist:
@@ -55,14 +55,13 @@ def rand(dist: PolyDist, ring: RingSpec, *, key: bytes, stream_id: int, tables: 
                 )
             return rns_coeffs
 
-        case DiscreteGaussian(n=_, stdev=stdev):
-            plan = tables.discrete_gaussian(stdev)
-            encoder = TreeNodeEncoder(plan.base_sample_dtype)
-            tree = plan.base_sampler_table.buffer.as_buffer()
-            if (combination := plan.sample_combination_table) is None:
-                return _sample(ring, key, stream_id, tree, encoder)
+        case DiscreteGaussian(stdev=stdev):
+            gaussian = tables.discrete_gaussian(stdev)
+            tree = gaussian.base_sampler_table.as_typed_buffer().cast("B")
+            if (combination := gaussian.sample_combination_table) is None:
+                return _sample(ring, key, stream_id, tree, gaussian.encoder)
             z_values = combination.as_typed_buffer()
-            return _large_discrete_gaussian(ring, key, stream_id, tree, z_values, encoder)
+            return _large_discrete_gaussian(ring, key, stream_id, tree, z_values, gaussian.encoder)
 
         case _:
             raise ValueError(f"Unsupported distribution: {dist!r}")
@@ -146,7 +145,7 @@ def _reduce_uniform_blocks(blocks: np.ndarray, modulus: int) -> tuple[np.ndarray
     return np.asarray(remainders, dtype=np.uint64), accepted
 
 
-def _sample(ring: RingSpec, key: bytes, stream_id: int, tree: memoryview, encoder: TreeNodeEncoder) -> np.ndarray:
+def _sample(ring: RingSpec, key: bytes, stream_id: int, tree: memoryview, encoder: tables.TreeNodeEncoder) -> np.ndarray:
     blocks = _chacha_blocks(key, stream_id, 0, ring.n)
     values = np.fromiter((_sample_one(tree, words, encoder) for words in blocks), dtype=np.int32, count=ring.n)
     min_value = values.min()
@@ -155,7 +154,7 @@ def _sample(ring: RingSpec, key: bytes, stream_id: int, tree: memoryview, encode
     return _lookup_mont_rns_coeffs(values - min_value, support, ring)
 
 
-def _sample_one(tree: memoryview, words: np.ndarray, encoder: TreeNodeEncoder, start: int = 0) -> int:
+def _sample_one(tree: memoryview, words: np.ndarray, encoder: tables.TreeNodeEncoder, start: int = 0) -> int:
     tree_pos = 0
     word_pos = start
     while True:
@@ -178,7 +177,7 @@ def _large_discrete_gaussian(
     stream_id: int,
     tree: memoryview,
     z_values: memoryview,
-    encoder: TreeNodeEncoder,
+    encoder: tables.TreeNodeEncoder,
 ) -> np.ndarray:
     num_lanes = 1 << (len(z_values) - 1)
     blocks = _chacha_blocks(key, stream_id, 0, ring.n * num_lanes)

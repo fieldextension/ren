@@ -50,6 +50,7 @@ class Op(IntEnum):
     # -- Scheduling / materialization --
     BUFFERIZE = auto()  # Marks a materialization point - lowered to ALLOC + STORE + AFTER
     CONTIGUOUS = auto()  # Marks "needs contiguous access" - lowered to BUFFER_VIEW or BUFFERIZE
+    TABLE = auto()  # Read-only table bound to a device buffer at link time
     BUFFER_VIEW = auto()  # Zero-copy view: src=(base,), arg=(result element count, offset in source elements)
     COPY = auto()  # Device-to-device transfer: COPY(src, DEVICE(target_device))
     BUFFER = auto()  # Owned storage: arg=ParamArg with backing Buffer, or a kernel register (AddrSpace.REG)
@@ -86,7 +87,7 @@ class GroupOp:
     Ring = frozenset({Op.ROTATE, Op.AUTOMORPHISM})
     Conversion = frozenset({Op.NTT, Op.INTT, Op.AUTOMORPHISM, Op.TO_RNS, Op.FROM_RNS, Op.TO_RING, Op.RESCALE, Op.COPY})
     Memory = frozenset({Op.PARAM, Op.GIDX, Op.INDEX, Op.LOAD, Op.STORE})
-    Defines = frozenset({Op.BUFFER, Op.ALLOC, Op.PARAM, Op.EXTERN})
+    Defines = frozenset({Op.TABLE, Op.BUFFER, Op.ALLOC, Op.PARAM, Op.EXTERN})
     Metadata = frozenset({Op.AS_RING, Op.AFTER})
 
     # Lowered: high-level ring ops that are rewritten to primitives during scheduling

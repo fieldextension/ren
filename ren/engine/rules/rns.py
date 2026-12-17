@@ -7,7 +7,7 @@ from ren.ir import Node, Op
 from ren.ir.node import KernelInfo, from_rns_limb_count
 from ren.montgomery import context
 from ren.ring import Residue, RingSpec
-from ren.tables import Tables, crt_precompute
+from ren import tables
 
 
 def _rns_call(kernel: Node, inputs: tuple[Node, ...], *effects: Node) -> Node:
@@ -26,9 +26,9 @@ def _to_rns(kernel: Node, out: Node, conversion: Node) -> Node:
     """Encode a signed coefficient modulo one prime per work item."""
     ring, device, words = conversion.arg.ring, kernel.arg.device, conversion.arg.limb_count
     n, dtype = ring.n, ring.dtype
-    rt = Tables(device).ring(ring)
-    tables = (rt.primes, rt.mont_p_inv, rt.mont_r2, rt.mont_radix32)
-    inputs = (out, conversion.src[0], *tables)
+    rt = tables.ring(ring)
+    constants = (rt.primes, rt.mont_p_inv, rt.mont_r2, rt.mont_radix32)
+    inputs = (out, conversion.src[0], *constants)
     dst, src, primes, pinvs, r2s, radixes = (Node.param(slot, arg) for slot, arg in enumerate(inputs))
 
     idx = Node.gidx(ring.storage_size)
@@ -61,9 +61,9 @@ def _from_rns(kernel: Node, out: Node, conversion: Node) -> Node:
     n, dtype, words = ring.n, ring.dtype, from_rns_limb_count(ring)
     u32, wide = dtypes.uint32, dtypes.uint64 if ring.dtype is dtypes.uint32 else dtypes.uint128
     coeff, first = Node.gidx(n), Node.const(0, dtypes.index)
-    rt = Tables(device).ring(ring)
-    tables = (rt.primes, rt.mont_p_inv, rt.mont_r2, rt.mont_radix32, rt.crt_inverses, rt.crt_partial_prods, rt.crt_q_half, rt.crt_q)
-    inputs = (out, conversion.src[0], *tables)
+    rt = tables.ring(ring)
+    constants = (rt.primes, rt.mont_p_inv, rt.mont_r2, rt.mont_radix32, rt.crt_inverses, rt.crt_partial_prods, rt.crt_q_half, rt.crt_q)
+    inputs = (out, conversion.src[0], *constants)
     dst, src, primes, pinvs, r2s, radixes, inverses, prefixes, half, q = (Node.param(slot, arg) for slot, arg in enumerate(inputs))
 
     # Registers keep one word type, so the uint128 products stay inside an iteration.
@@ -164,7 +164,7 @@ def _to_ring(kernel: Node, out: Node, conversion: Node) -> Node | None:
     radix = 1 << (ring.dtype.itemsize * 8)
     negative = Node.const(0, dtypes.bool) if conversion.arg.residue is Residue.BALANCED else None
     digits: list[Node] = []
-    _, inverses = crt_precompute(ring.moduli)
+    _, inverses = tables.crt_precompute(ring.moduli)
     for p, inverse in zip(ring.moduli, inverses):
         prime, pinv = Node.const(p, ring.dtype), Node.const(context(ring.dtype, p).p_inv, ring.dtype)
         delta = mod_sub(rows[p], _weighted_sum(digits, ring, p), prime) if digits else rows[p]

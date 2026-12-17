@@ -101,7 +101,7 @@ class AddrSpace(IntEnum):
 
 @dataclass(frozen=True, slots=True, order=True)
 class ParamArg:
-    """Slot with an extent and device for storage, or just a slot for a by-value parameter."""
+    """A storage slot has a size. Its device can be inferred from the consuming kernel for tables."""
 
     slot: int
     size: int | None = None
@@ -110,10 +110,8 @@ class ParamArg:
     addrspace: AddrSpace = AddrSpace.GLOBAL
 
     def __post_init__(self) -> None:
-        if (self.size is None) != (self.device is None):
-            raise ValueError("storage size and device must be supplied together")
-        if self.size is None and self.buffer is not None:
-            raise ValueError("a by-value parameter cannot have a backing buffer")
+        if self.size is None and (self.device is not None or self.buffer is not None):
+            raise ValueError("a by-value parameter cannot have storage")
         if self.size is not None and self.size <= 0:
             raise ValueError("storage size must be positive")
 
@@ -199,6 +197,11 @@ class Node(ScalarMixin, metaclass=CacheMeta):
         return Node.from_buffer(Buffer(device, size * dtype.itemsize), dtype)
 
     @staticmethod
+    def table(dtype: DType, raw: bytes) -> Node:
+        """Keep immutable data in the graph until a call binds it to a device."""
+        return Node(Op.TABLE, dtype, arg=raw)
+
+    @staticmethod
     def alloc(device: str, size: int, dtype: DType) -> Node:
         return Node(Op.ALLOC, dtype, arg=ParamArg(next(Node.unique_num), size, device))
 
@@ -212,7 +215,7 @@ class Node(ScalarMixin, metaclass=CacheMeta):
             raise ValueError("parameter slot must be non-negative")
         if source.is_scalar_param or source.op in {Op.CONST, Op.CAST} and source.const_val is not None:
             return Node(Op.PARAM, source.dtype, arg=ParamArg(slot))
-        return Node(Op.PARAM, source.dtype, arg=ParamArg(slot, source._storage_size(), source.device))
+        return Node(Op.PARAM, source.dtype, arg=ParamArg(slot, source._storage_size(), source._device))
 
     @property
     def is_scalar_param(self) -> bool:
@@ -280,10 +283,12 @@ class Node(ScalarMixin, metaclass=CacheMeta):
     def _device(self) -> str | None:
         if self.op in {Op.DEVICE, Op.BUFFERIZE}:
             return self.arg
+        if self.op is Op.TABLE:
+            return None
+        if self.op is Op.AFTER:
+            return self.src[0]._device
         if self.op in GroupOp.Defines:
             return self.arg.device
-        if self.op in {Op.SINK, Op.AFTER}:
-            return self.src[0]._device
         if self.op is Op.COPY:
             return self.src[1]._device
         for x in self.src:
@@ -300,6 +305,8 @@ class Node(ScalarMixin, metaclass=CacheMeta):
 
     @property
     def size(self) -> int:
+        if self.op is Op.TABLE:
+            return len(self.arg) // self.dtype.itemsize
         if self.op in GroupOp.Defines and not self.is_scalar_param:
             return self.arg.size
         if self.op is Op.BUFFER_VIEW:
@@ -504,6 +511,9 @@ class Node(ScalarMixin, metaclass=CacheMeta):
         fmt = self.dtype.fmt
         if not DType.is_int_fmt(fmt):
             raise TypeError(f"no integer buffer format for {self.dtype}")
+        root, offset = self.buffer_view
+        if root.op is Op.TABLE:
+            return memoryview(root.arg)[offset : offset + self.base.size * self.dtype.itemsize].cast(fmt)
         return self.buffer.as_buffer().cast(fmt)
 
     @property
@@ -793,6 +803,8 @@ class Node(ScalarMixin, metaclass=CacheMeta):
             return f"scalar {self.arg.slot}"
         if self.op is Op.CONST:
             return _format_int(self.arg)
+        if self.op is Op.TABLE:
+            return f"{len(self.arg)} bytes"
         if self.op in GroupOp.Defines:
             return f"{self.arg.slot}: {self.arg.device}[{self.arg.size}]"
         if self.op in {Op.DEVICE, Op.RANGE}:

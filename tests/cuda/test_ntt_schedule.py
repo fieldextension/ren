@@ -1,5 +1,3 @@
-from unittest.mock import Mock
-
 import pytest
 
 from ren.backends.cuda.lowering import call_lowering
@@ -7,16 +5,9 @@ from ren.backends.cuda.ntt import NTTLaunchConfig, _build_merge_ntt_schedule, _b
 from ren.dtype import dtypes
 from ren.ir import Op
 from ren.ir.node import KernelInfo, Node, ParamArg
-from ren.tables import Tables
+from ren import tables
 from tests.cuda.program_signature import assert_matches_signature
 from tests.utils import _ring, stand_in_ring_tables
-
-
-def _device_tables(monkeypatch, ring):
-    tables = {device: stand_in_ring_tables(ring.dtype) for device in ("cuda:0", "cuda:1")}
-    for device, rt in tables.items():
-        monkeypatch.setitem(Tables._instances, device, Mock(ring=Mock(return_value=rt)))
-    return tables
 
 
 def _ntt_calls(rules, ring, inverse, *, device="cuda:0", out_slot=1):
@@ -75,22 +66,23 @@ def test_merge_schedule_at_65536(dtype, inverse):
 
 @pytest.mark.parametrize("arch", ["sm_89", "sm_120"])
 @pytest.mark.parametrize("inverse", [False, True])
-def test_ntt_calls_bind_each_phase(arch, inverse, monkeypatch):
+def test_ntt_calls_bind_each_phase(arch, inverse):
     ring = _ring(65536, [31] * 5)
     rules = call_lowering(arch)
     build = _build_radix8_ntt_schedule if arch == "sm_120" else _build_merge_ntt_schedule
     phases = build(ring, inverse=inverse)
     assert len(phases) > 1
-    for device, rt in _device_tables(monkeypatch, ring).items():
+    rt = tables.ring(ring)
+    for device in ("cuda:0", "cuda:1"):
         calls, rebound = (_ntt_calls(rules, ring, inverse, device=device, out_slot=slot) for slot in (1, 2))
-        tables = (rt.ntt_psis_inv, rt.primes, rt.mont_p_inv, rt.n_inv) if inverse else (rt.ntt_psis, rt.primes, rt.mont_p_inv)
+        args = (rt.ntt_psis_inv, rt.primes, rt.mont_p_inv, rt.n_inv) if inverse else (rt.ntt_psis, rt.primes, rt.mont_p_inv)
         for i, (call, other_call, phase) in enumerate(zip(calls, rebound, phases, strict=True)):
             program = call.body
             assert_matches_signature(call)
             assert program is other_call.body and program.src[0].arg.name == phase.kernel_name
             assert [arg.arg.slot for arg in call.inputs[:2]] == [0 if i == 0 else 1, 1]
             assert [arg.arg.slot for arg in other_call.inputs[:2]] == [0 if i == 0 else 2, 2]
-            assert call.inputs[2:-3] == tables
+            assert call.inputs[2:-3] == args
             assert [arg.const_val for arg in call.inputs[-3:]] == [16, phase.logm, phase.outer_count]
             assert (program.arg.global_size, program.arg.local_size, program.arg.shared_mem) == ((*phase.grid_xy, 5), phase.block, phase.shared_bytes)
             assert program.arg.threads == 0
@@ -125,7 +117,7 @@ def test_ntt_calls_bind_each_phase(arch, inverse, monkeypatch):
 def test_ntt_schedule_lazy_prime_boundary(arch, n, dtype, prime_sizes, arithmetic, inverse, monkeypatch):
     """A single wide prime disables lazy arithmetic without changing the radix schedule."""
     ring = _ring(n, prime_sizes, dtype=dtype)
-    _device_tables(monkeypatch, ring)
+    monkeypatch.setattr(tables, "ring", lambda _: stand_in_ring_tables(dtype))
     names = [call.body.src[0].arg.name for call in _ntt_calls(call_lowering(arch), ring, inverse)]
     direction = "inverse" if inverse else "forward"
     if arithmetic == "merge":

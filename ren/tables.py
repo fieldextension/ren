@@ -1,23 +1,28 @@
-from collections import deque
-from dataclasses import dataclass
-from fractions import Fraction
-from math import prod
-from functools import cache, cached_property
-
 import bisect
 import ctypes
 import itertools
+from collections import defaultdict, deque
+from collections.abc import Hashable, Iterable, Iterator
+from dataclasses import dataclass
+from fractions import Fraction
+from functools import cache, cached_property
+from math import prod
 from typing import ClassVar
+
 import mpmath
 import numpy as np
 
-from ren.dtype import dtypes, DType, to_np_dtype
+import ren.montgomery as mont
+from ren.dtype import DType, dtypes, from_np_dtype, to_np_dtype
 from ren.ir import Node
 from ren.ir.node import from_rns_limb_count
-import ren.montgomery as mont
 from ren.prof import trace
 from ren.ring import RingSpec
 from ren.utils import find_contiguous_subset
+
+
+def _table(data: np.ndarray) -> Node:
+    return Node.table(from_np_dtype(data.dtype), data.tobytes())
 
 
 def _readonly_array(arr: np.ndarray) -> np.ndarray:
@@ -29,131 +34,29 @@ def _readonly_array(arr: np.ndarray) -> np.ndarray:
 def _get_bitrev_indices(n: int) -> np.ndarray:
     """Get bit-reversal permutation indices for size n (cached)."""
     bits = n.bit_length() - 1
-    indices = np.arange(n, dtype=np.uint32)
-    rev = np.zeros(n, dtype=np.uint32)
+    indices = np.arange(n, dtype=np.int64)
+    rev = np.zeros_like(indices)
     for b in range(bits):
         rev |= ((indices >> b) & 1) << (bits - 1 - b)
     return _readonly_array(rev)
 
 
-def _to_device(device: str, data: np.ndarray | bytearray, dtype: DType) -> Node:
-    """Upload the table and keep its element type on the buffer node."""
-    raw = memoryview(data).cast("B")
-    node = Node.new_buffer(device, max(1, raw.nbytes // dtype.itemsize), dtype)
-    if raw.nbytes:
-        node.buffer.copyin(raw)
-    else:
-        node.buffer.allocate()
-    return node
-
-
+@dataclass(frozen=True)
 class NTTParams:
-    """NTT parameters for a single (n, p) where p is a prime modulus. Lazy computation with shared intermediate."""
+    """NTT parameters shared by rings with the same degree and prime."""
 
-    __slots__ = ("n", "p", "root", "n_inv", "_psis_raw", "_psis_bitrev", "_psis_inv_bitrev", "_omega_powers", "_rotation_factors")
+    n: int
+    p: int
+    root: int
 
-    def __init__(self, n: int, p: int, root: int, n_inv: int):
-        self.n = n
-        self.p = p
-        self.root = root
-        self.n_inv = n_inv
-        self._psis_raw: np.ndarray | None = None
-        self._psis_bitrev: np.ndarray | None = None
-        self._psis_inv_bitrev: np.ndarray | None = None
-        self._omega_powers: np.ndarray | None = None
-        self._rotation_factors: dict[int, np.ndarray] = {}
-
-    def _get_psis_raw(self) -> np.ndarray:
-        if self._psis_raw is None:
-            psis = np.empty(self.n, dtype=np.uint64)
-            psi_power = 1
-            for i in range(self.n):
-                psis[i] = psi_power
-                psi_power = (psi_power * self.root) % self.p
-            self._psis_raw = psis
-        return self._psis_raw
-
-    @property
-    def psis_bitrev(self) -> np.ndarray:
-        if self._psis_bitrev is None:
-            self._psis_bitrev = self._get_psis_raw()[_get_bitrev_indices(self.n)]
-        return self._psis_bitrev
-
-    @property
-    def psis_inv_bitrev(self) -> np.ndarray:
-        if self._psis_inv_bitrev is None:
-            psis_raw = self._get_psis_raw()
-            psis_inv = np.empty(self.n, dtype=np.uint64)
-            psis_inv[0] = 1
-            psis_inv[1:] = (self.p - psis_raw[-1:0:-1]) % self.p
-            self._psis_inv_bitrev = psis_inv[_get_bitrev_indices(self.n)]
-        return self._psis_inv_bitrev
-
-    @property
-    def omega_powers(self) -> np.ndarray:
-        if self._omega_powers is None:
-            psis_raw = self._get_psis_raw()
-            half = self.n // 2
-            omega = np.empty(self.n, dtype=np.uint64)
-            omega[:half] = psis_raw[::2]
-            omega[half:] = (self.p - psis_raw[::2]) % self.p
-            self._omega_powers = omega
-        return self._omega_powers
-
-    def get_rotation_factors(self, k: int) -> np.ndarray:
-        """Get complete rotation factors for NTT-domain rotation by k."""
-        k = k % (2 * self.n)
-        if k not in self._rotation_factors:
-            k_norm = k % self.n
-            negate = k >= self.n
-
-            bitrev = _get_bitrev_indices(self.n)
-            indices = (bitrev.astype(np.uint64) * k_norm) % self.n
-            omega_ik = self.omega_powers[indices]
-            psi_k = self._get_psis_raw()[k_norm]
-
-            result = (omega_ik.astype(object) * int(psi_k)) % self.p
-            if negate:
-                result = (self.p - result) % self.p
-            self._rotation_factors[k] = np.array(result, dtype=np.uint64)
-        return self._rotation_factors[k]
-
-
-@dataclass(slots=True, frozen=True)
-class BaseChange:
-    """Precomputed tables for RNS base conversion."""
-
-    inv_src: tuple[int, ...]
-    mi_mod: tuple[tuple[int, ...], ...]
-    prod_src_mod_dst: tuple[int, ...]
-
-
-@dataclass(slots=True, frozen=True)
-class _MontgomeryChangeHostTables:
-    inv_src: np.ndarray
-    mi_r2_scaled: np.ndarray
-    prod_r2_scaled: np.ndarray
-
-
-def _build_base_change(src: tuple[int, ...], dst: tuple[int, ...]) -> BaseChange:
-    prod_src = 1
-    for p in src:
-        prod_src *= p
-    inv_src: list[int] = []
-    mi_mod_rows: list[tuple[int, ...]] = []
-    prod_mod_dst: list[int] = []
-    for p in src:
-        Mi = prod_src // p
-        inv_src.append(pow(Mi % p, -1, p))
-    for q in dst:
-        mi_mod_rows.append(tuple((prod_src // p) % q for p in src))
-        prod_mod_dst.append(prod_src % q)
-
-    return BaseChange(
-        inv_src=tuple(inv_src),
-        mi_mod=tuple(mi_mod_rows),
-        prod_src_mod_dst=tuple(prod_mod_dst),
-    )
+    @cached_property
+    def psis(self) -> np.ndarray:
+        psis = np.empty(self.n, dtype=np.uint64)
+        psi_power = 1
+        for i in range(self.n):
+            psis[i] = psi_power
+            psi_power = (psi_power * self.root) % self.p
+        return _readonly_array(psis)
 
 
 @cache
@@ -163,7 +66,6 @@ def _ntt_params(n: int, q: int) -> NTTParams:
     if q <= 1 or (q - 1) % (2 * n) != 0:
         raise ValueError(f"NTT parameters require q > 1 and (q-1) divisible by 2n, got n={n}, q={q}")
 
-    n_inv = pow(n, -1, q)
     group_order = q - 1
     exponent = group_order // (2 * n)
     psi = 0
@@ -172,38 +74,7 @@ def _ntt_params(n: int, q: int) -> NTTParams:
         if pow(candidate, n, q) != 1:
             psi = candidate
             break
-    return NTTParams(n=n, p=q, root=psi, n_inv=n_inv)
-
-
-@cache
-def _get_base_change(src: tuple[int, ...], dst: tuple[int, ...]) -> BaseChange:
-    return _build_base_change(src, dst)
-
-
-def _r2_scaled_values(values: tuple[int, ...], moduli: tuple[int, ...], *, dtype: DType) -> np.ndarray:
-    ctxs = tuple(mont.context(dtype, modulus) for modulus in moduli)
-    return _readonly_array(
-        np.array(
-            [value * ctx.r2 % ctx.modulus for value, ctx in zip(values, ctxs, strict=True)],
-            dtype=to_np_dtype(dtype),
-        )
-    )
-
-
-def _r2_scaled_rows(rows: tuple[tuple[int, ...], ...], moduli: tuple[int, ...], *, dtype: DType) -> np.ndarray:
-    ctxs = tuple(mont.context(dtype, modulus) for modulus in moduli)
-    scaled = [value * ctx.r2 % ctx.modulus for row, ctx in zip(rows, ctxs, strict=True) for value in row]
-    return _readonly_array(np.array(scaled, dtype=to_np_dtype(dtype)))
-
-
-@cache
-def _host_change_tables(src: tuple[int, ...], dst: tuple[int, ...], dtype: DType) -> _MontgomeryChangeHostTables:
-    bc = _get_base_change(src, dst)
-    return _MontgomeryChangeHostTables(
-        inv_src=_readonly_array(np.array(bc.inv_src, dtype=to_np_dtype(dtype))),
-        mi_r2_scaled=_r2_scaled_rows(bc.mi_mod, dst, dtype=dtype),
-        prod_r2_scaled=_r2_scaled_values(bc.prod_src_mod_dst, dst, dtype=dtype),
-    )
+    return NTTParams(n=n, p=q, root=psi)
 
 
 def _pack_u32_bignums(values: tuple[int, ...], limb_count: int) -> np.ndarray:
@@ -236,362 +107,191 @@ def crt_precompute(moduli: tuple[int, ...]) -> tuple[tuple[int, ...], tuple[int,
     return tuple(partial_prods), tuple(inverses)
 
 
-@cache
-def _host_inv_prod_mont(src: tuple[int, ...], dst: tuple[int, ...], dtype: DType) -> np.ndarray:
-    vals: list[int] = []
-    for q in dst:
-        acc = 1
-        for p in src:
-            acc = (acc * pow(p, -1, q)) % q
-        vals.append(mont.context(dtype, q).encode(acc))
-    return _readonly_array(np.array(vals, dtype=to_np_dtype(dtype)))
+type _Row = int | tuple[int, ...] | np.ndarray
 
 
-def _require_compatible_ring_tables(src: RingSpec, dst: RingSpec) -> None:
-    if src.n != dst.n:
-        raise ValueError(f"ring degree mismatch: {src.n} != {dst.n}")
-    if src.dtype is not dst.dtype:
-        raise ValueError(f"ring dtype mismatch: {src.dtype} != {dst.dtype}")
-
-
-class Tables:
-    """
-    Per-device table cache (singleton per device).
-
-    Usage:
-        tables = Tables("cuda:0")
-        ring_tables = tables.ring(my_ring)
-        primes_buf = ring_tables.primes
-    """
-
-    __slots__ = ("_device", "_rings", "_base_changes", "_rescales", "_dists")
-    _instances: ClassVar[dict[str, Tables]] = {}
-
-    _device: str
-    _rings: dict[tuple, RingTables]
-    _base_changes: dict[tuple, BaseChangeTables]
-    _rescales: dict[tuple, RescaleTables]
-    _dists: DistTables
-
-    def __new__(cls, device: str) -> Tables:
-        if device not in cls._instances:
-            inst = super().__new__(cls)
-            inst._device = device
-            inst._rings = {}
-            inst._base_changes = {}
-            inst._rescales = {}
-            inst._dists = DistTables(device)
-            cls._instances[device] = inst
-        return cls._instances[device]
-
-    @property
-    def device(self) -> str:
-        return self._device
-
-    def ring(self, ring: RingSpec) -> RingTables:
-        key = ring.key
-        if key not in self._rings:
-            match = self._find_contiguous_parent(ring)
-            if match is not None:
-                parent, prime_offset = match
-                self._rings[key] = RingTables(self.device, ring, parent=parent, prime_offset=prime_offset)
-            else:
-                self._rings[key] = RingTables(self.device, ring)
-        return self._rings[key]
-
-    def _find_contiguous_parent(self, ring: RingSpec) -> tuple[RingTables, int] | None:
-        for rt in self._rings.values():
-            if rt._ring.n != ring.n or rt._ring.dtype is not ring.dtype:
-                continue
-            start = find_contiguous_subset(rt._ring.moduli, ring.moduli)
-            if start is not None:
-                return rt, start
-        return None
-
-    def base_change(self, src: RingSpec, dst: RingSpec) -> BaseChangeTables:
-        _require_compatible_ring_tables(src, dst)
-        key = (src.key, dst.key)
-        if key not in self._base_changes:
-            self._base_changes[key] = BaseChangeTables(self.device, src, dst)
-        return self._base_changes[key]
-
-    def rescale(self, src: RingSpec, q_ring: RingSpec) -> RescaleTables:
-        _require_compatible_ring_tables(src, q_ring)
-        key = (src.key, q_ring.key)
-        if key not in self._rescales:
-            self._rescales[key] = RescaleTables(self.device, src, q_ring)
-        return self._rescales[key]
-
-    @property
-    def dists(self) -> DistTables:
-        return self._dists
-
-    @classmethod
-    def clear(cls, device: str | None = None) -> None:
-        if device is None:
-            cls._instances.clear()
-        elif device in cls._instances:
-            del cls._instances[device]
-
-
+@dataclass(frozen=True)
 class RingTables:
-    """
-    Precomputed tables for a specific ring on a specific device.
-    Uses @cached_property for lazy computation.
-    When a parent RingTables exists, properties return zero-copy views
-    into the parent's buffers instead of allocating separate device memory.
-    """
+    """Immutable tables for a ring, computed on first use."""
 
-    __slots__ = ("_device", "_ring", "_ntt_params", "_parent", "_prime_offset", "_rot_cache", "__dict__")
+    ring: RingSpec
 
-    def __init__(self, device: str, ring: RingSpec, parent: RingTables | None = None, prime_offset: int = 0):
-        self._device = device
-        self._ring = ring
-        self._ntt_params: tuple[NTTParams, ...] = () if parent is not None else tuple(_ntt_params(ring.n, p) for p in ring.moduli)
-        self._parent = parent
-        self._prime_offset = prime_offset
-        self._rot_cache: dict[int, Node] = {}
+    _tables: ClassVar[defaultdict[tuple[DType, int, Hashable], dict[tuple[int, ...], Node]]] = defaultdict(dict)
 
     @property
-    def device(self) -> str:
-        return self._device
-
-    @property
-    def n(self) -> int:
-        return self._ring.n
-
-    @property
-    def num_primes(self) -> int:
-        return len(self._ring.moduli)
-
-    @property
-    def dtype(self) -> DType:
-        return self._ring.dtype
-
-    @cached_property
     def primes(self) -> Node:
-        if self._parent is not None:
-            return self._parent.primes.view(self.num_primes, self._prime_offset)
-        with trace("tables.primes", device=self.device):
-            primes = np.array(self._ring.moduli, dtype=to_np_dtype(self.dtype))
-            return _to_device(self.device, primes, self.dtype)
+        return self._rows("primes", self.ring.moduli)
 
-    @cached_property
+    @property
+    def mont_p_inv(self) -> Node:
+        return self._rows("p_inv", (ctx.p_inv for ctx in self._contexts()))
+
+    @property
+    def mont_r2(self) -> Node:
+        # R^2 mod p, for using Montgomery multiplication to convert to Montgomery form.
+        # Shoup multiplication may be faster but requires twice as much storage.
+        return self.r2_scaled((1,))
+
+    @property
     def mont_radix32(self) -> Node:
         # Base 2^32 in Montgomery form, for signed integer limb conversion.
-        if self._parent is not None:
-            return self._parent.mont_radix32.view(self.num_primes, self._prime_offset)
-        vals = np.array([mont.context(self.dtype, q).encode(1 << 32) for q in self._ring.moduli], dtype=to_np_dtype(self.dtype))
-        return _to_device(self.device, vals, self.dtype)
-
-    @cached_property
-    def ntt_psis(self) -> Node:
-        if self._parent is not None:
-            return self._parent.ntt_psis.view(self._ring.storage_size, self.n * self._prime_offset)
-        flat = np.concatenate([mont.context(self.dtype, params.p).encode(params.psis_bitrev) for params in self._ntt_params])
-        return _to_device(self.device, flat, self.dtype)
-
-    @cached_property
-    def ntt_psis_inv(self) -> Node:
-        if self._parent is not None:
-            return self._parent.ntt_psis_inv.view(self._ring.storage_size, self.n * self._prime_offset)
-        flat = np.concatenate([mont.context(self.dtype, params.p).encode(params.psis_inv_bitrev) for params in self._ntt_params])
-        return _to_device(self.device, flat, self.dtype)
-
-    @cached_property
-    def n_inv(self) -> Node:
-        if self._parent is not None:
-            return self._parent.n_inv.view(self.num_primes, self._prime_offset)
-        n_invs = np.array(
-            [mont.context(self.dtype, params.p).encode(params.n_inv) for params in self._ntt_params],
-            dtype=to_np_dtype(self.dtype),
-        )
-        return _to_device(self.device, n_invs, self.dtype)
-
-    @cached_property
-    def mont_p_inv(self) -> Node:
-        if self._parent is not None:
-            return self._parent.mont_p_inv.view(self.num_primes, self._prime_offset)
-        vals = np.array([mont.context(self.dtype, q).p_inv for q in self._ring.moduli], dtype=to_np_dtype(self.dtype))
-        return _to_device(self.device, vals, self.dtype)
-
-    @cached_property
-    def mont_r2(self) -> Node:
-        # R^2 mod p, for using Montgomery multiplication to convert to Montgomery form
-        # It may be faster to do the conversion using Shoup multiplication, but that
-        # requires storing twice as much data.
-        if self._parent is not None:
-            return self._parent.mont_r2.view(self.num_primes, self._prime_offset)
-        vals = np.array([mont.context(self.dtype, q).r2 for q in self._ring.moduli], dtype=to_np_dtype(self.dtype))
-        return _to_device(self.device, vals, self.dtype)
-
-    def _from_rns_limb_count(self) -> int:
-        return from_rns_limb_count(self._ring)
+        return self.encoded_scalar(1 << 32)
 
     @property
-    def crt_precompute(self) -> tuple[tuple[int, ...], tuple[int, ...]]:
-        """CRT partial products and modular inverses for this ring's moduli."""
-        return crt_precompute(self._ring.moduli)
+    def n_inv(self) -> Node:
+        return self.encoded_inverse(self.ring.n)
+
+    @property
+    def ntt_psis(self) -> Node:
+        return self._psi_table(1, 0)
+
+    @property
+    def ntt_psis_inv(self) -> Node:
+        return self._psi_table(-1, 0)
+
+    @cached_property
+    def cofactors(self) -> tuple[int, ...]:
+        return tuple(self.ring.q // p for p in self.ring.moduli)
+
+    @cached_property
+    def cofactor_inverses(self) -> Node:
+        values = [pow(m, -1, p) for m, p in zip(self.cofactors, self.ring.moduli, strict=True)]
+        return _table(np.array(values, dtype=to_np_dtype(self.ring.dtype)))
 
     @cached_property
     def crt_inverses(self) -> Node:
         # partial_prods[i]^{-1} mod moduli[i], normal form, one scalar per prime.
-        _, inverses = self.crt_precompute
-        vals = np.array(inverses, dtype=to_np_dtype(self.dtype))
-        return _to_device(self.device, vals, self.dtype)
+        _, inverses = crt_precompute(self.ring.moduli)
+        vals = np.array(inverses, dtype=to_np_dtype(self.ring.dtype))
+        return _table(vals)
 
     @cached_property
     def crt_partial_prods(self) -> Node:
         # partial_prods[i] = prod(moduli[:i]) as [k, limb_count] little-endian u32.
-        partial_prods, _ = self.crt_precompute
-        out = _pack_u32_bignums(partial_prods, self._from_rns_limb_count())
-        return _to_device(self.device, out.reshape(-1), dtypes.uint32)
+        partial_prods, _ = crt_precompute(self.ring.moduli)
+        out = _pack_u32_bignums(partial_prods, from_rns_limb_count(self.ring))
+        return _table(out)
 
     @cached_property
     def crt_q(self) -> Node:
-        out = _pack_u32_bignums((self._ring.q,), self._from_rns_limb_count())
-        return _to_device(self.device, out.reshape(-1), dtypes.uint32)
+        out = _pack_u32_bignums((self.ring.q,), from_rns_limb_count(self.ring))
+        return _table(out)
 
     @cached_property
     def crt_q_half(self) -> Node:
-        out = _pack_u32_bignums((self._ring.q // 2,), self._from_rns_limb_count())
-        return _to_device(self.device, out.reshape(-1), dtypes.uint32)
+        out = _pack_u32_bignums((self.ring.q // 2,), from_rns_limb_count(self.ring))
+        return _table(out)
 
-    def get_rotation_factors(self, k: int) -> Node:
-        k = k % (2 * self.n)
-        if k not in self._rot_cache:
-            if self._parent is not None:
-                self._rot_cache[k] = self._parent.get_rotation_factors(k).view(self._ring.storage_size, self.n * self._prime_offset)
-            else:
-                flat = np.concatenate([mont.context(self.dtype, params.p).encode(params.get_rotation_factors(k)) for params in self._ntt_params])
-                self._rot_cache[k] = _to_device(self.device, flat, self.dtype)
-        return self._rot_cache[k]
+    def encoded_scalar(self, value: int) -> Node:
+        return self._rows(("scalar", value), (ctx.encode(value) for ctx in self._contexts()))
+
+    def encoded_inverse(self, value: int) -> Node:
+        rows = (ctx.encode(pow(value, -1, ctx.modulus)) for ctx in self._contexts())
+        return self._rows(("inverse", value), rows)
+
+    def r2_scaled(self, values: tuple[int, ...]) -> Node:
+        """One row per prime with one R²-scaled entry per value."""
+        rows = (tuple(v * ctx.r2 % ctx.modulus for v in values) for ctx in self._contexts())
+        return self._rows(("r2", values), rows, width=len(values))
+
+    def rotation_factors(self, k: int) -> Node:
+        # A shift by k multiplies each NTT value by the kth power of its odd root.
+        k %= 2 * self.ring.n
+        return self._psi_table(2 * k, k)
+
+    def _psi_table(self, step: int, offset: int) -> Node:
+        n = self.ring.n
+
+        def rows() -> Iterator[np.ndarray]:
+            exponents = step * _get_bitrev_indices(n) + offset
+            # psi**n == -1, so each wrap around the cached powers flips the sign.
+            wraps, indices = np.divmod(exponents, n)
+            negate = wraps & 1
+            for ctx in self._contexts():
+                p = ctx.modulus
+                powers = _ntt_params(n, p).psis[indices]
+                yield ctx.encode(np.where(negate, p - powers, powers))
+
+        return self._rows(("psi", step, offset), rows(), width=n)
+
+    def _contexts(self) -> Iterator[mont.Montgomery]:
+        return (mont.context(self.ring.dtype, p) for p in self.ring.moduli)
+
+    def _rows(self, key: Hashable, rows: Iterable[_Row], *, width: int = 1) -> Node:
+        """Reuse contiguous rows before consuming the generator, one scalar or vector per prime."""
+        moduli, dtype = self.ring.moduli, self.ring.dtype
+        tables = self._tables[dtype, width, key]
+        if moduli in tables:
+            return tables[moduli]
+        for primes, root in tables.items():
+            if (offset := find_contiguous_subset(primes, moduli)) is not None:
+                table = root.view(len(moduli) * width, offset * width)
+                break
+        else:
+            with trace("tables.rows"):
+                row_dtype = np.dtype((to_np_dtype(dtype), (width,)))
+                table = _table(np.fromiter(rows, dtype=row_dtype, count=len(moduli)))
+        tables[moduli] = table
+        return table
 
 
+@dataclass(frozen=True)
 class BaseChangeTables:
     """Precomputed tables for RNS base conversion."""
 
-    __slots__ = ("_device", "_src", "_dst", "__dict__")
+    src: RingSpec
+    dst: RingSpec
 
-    def __init__(self, device: str, src: RingSpec, dst: RingSpec):
-        self._device = device
-        self._src = src
-        self._dst = dst
+    def __post_init__(self) -> None:
+        if self.src.n != self.dst.n:
+            raise ValueError(f"ring degree mismatch: {self.src.n} != {self.dst.n}")
+        if self.src.dtype is not self.dst.dtype:
+            raise ValueError(f"ring dtype mismatch: {self.src.dtype} != {self.dst.dtype}")
 
     @property
-    def device(self) -> str:
-        return self._device
-
-    @cached_property
     def inv_src(self) -> Node:
-        host = _host_change_tables(self._src.moduli, self._dst.moduli, self._dst.dtype)
-        return _to_device(self.device, host.inv_src, self._dst.dtype)
+        return ring(self.src).cofactor_inverses
 
-    @cached_property
+    @property
     def mi_r2_scaled(self) -> Node:
-        host = _host_change_tables(self._src.moduli, self._dst.moduli, self._dst.dtype)
-        return _to_device(self.device, host.mi_r2_scaled, self._dst.dtype)
+        return ring(self.dst).r2_scaled(ring(self.src).cofactors)
 
-    @cached_property
+    @property
     def prod_r2_scaled(self) -> Node:
-        host = _host_change_tables(self._src.moduli, self._dst.moduli, self._dst.dtype)
-        return _to_device(self.device, host.prod_r2_scaled, self._dst.dtype)
-
-
-@cache
-def _host_encoded_scalar(value: int, moduli: tuple[int, ...], dtype: DType) -> np.ndarray:
-    return _readonly_array(np.array([mont.context(dtype, modulus).encode(value % modulus) for modulus in moduli], dtype=to_np_dtype(dtype)))
+        return ring(self.dst).r2_scaled((self.src.q,))
 
 
 class RescaleTables:
-    """Precomputed tables for rescale."""
+    """Precomputed constants and limb positions for one rescale."""
 
-    __slots__ = (
-        "_device",
-        "_src",
-        "_dst",
-        "_removed_ring",
-        "_added_prod",
-        "_removed_src_indices_host",
-        "_dst_src_indices_host",
-        "__dict__",
-    )
-
-    def __init__(self, device: str, src: RingSpec, q_ring: RingSpec):
-        self._device = device
-        self._src = src
-        self._dst = q_ring
-
-        dst_moduli = set(q_ring.moduli)
-        src_indices = {modulus: idx for idx, modulus in enumerate(src.moduli)}
-        missing = np.iinfo(np.uint32).max
-        removed_pairs = [(idx, modulus) for idx, modulus in enumerate(src.moduli) if modulus not in dst_moduli]
-        removed_moduli = tuple(modulus for _, modulus in removed_pairs)
-        self._removed_ring = RingSpec(n=src.n, moduli=removed_moduli, dtype=src.dtype)
-        self._removed_src_indices_host = _readonly_array(np.array([idx for idx, _ in removed_pairs], dtype=np.uint32))
-        self._dst_src_indices_host = _readonly_array(np.array([src_indices.get(modulus, missing) for modulus in q_ring.moduli], dtype=np.uint32))
-        src_moduli = set(src.moduli)
-        added_prod = 1
-        for modulus in q_ring.moduli:
-            if modulus not in src_moduli:
-                added_prod *= modulus
-        self._added_prod = added_prod
+    def __init__(self, src: RingSpec, dst: RingSpec):
+        positions = {p: i for i, p in enumerate(src.moduli)}
+        dst_primes = set(dst.moduli)
+        removed = tuple(p for p in src.moduli if p not in dst_primes)
+        self.dst = dst
+        self.removed = RingSpec(src.n, removed, src.dtype)
+        self.removed_src_indices = tuple(positions[p] for p in removed)
+        self.dst_src_indices = tuple(positions.get(p) for p in dst.moduli)
+        self.added_prod = prod(p for p in dst.moduli if p not in positions)
+        self.base_change = base_change(self.removed, dst)
 
     @property
-    def device(self) -> str:
-        return self._device
-
-    @property
-    def added_prod(self) -> int:
-        """Product of destination primes that were not in the source basis. 1 when dst is a subset of src."""
-        return self._added_prod
-
-    @cached_property
-    def removed_src_indices(self) -> Node:
-        return _to_device(self.device, self._removed_src_indices_host, dtypes.uint32)
-
-    @cached_property
-    def dst_src_indices(self) -> Node:
-        return _to_device(self.device, self._dst_src_indices_host, dtypes.uint32)
-
-    @cached_property
     def added_prod_removed_mont(self) -> Node:
-        host = _host_encoded_scalar(self._added_prod, self._removed_ring.moduli, self._src.dtype)
-        return _to_device(self.device, host, self._src.dtype)
+        return ring(self.removed).encoded_scalar(self.added_prod)
 
-    @cached_property
+    @property
     def added_prod_dst_mont(self) -> Node:
-        host = _host_encoded_scalar(self._added_prod, self._dst.moduli, self._dst.dtype)
-        return _to_device(self.device, host, self._dst.dtype)
-
-    @cached_property
-    def inv_src(self) -> Node:
-        return Tables(self.device).base_change(self._removed_ring, self._dst).inv_src
+        return ring(self.dst).encoded_scalar(self.added_prod)
 
     @property
-    def mi_r2_scaled(self) -> Node:
-        return Tables(self.device).base_change(self._removed_ring, self._dst).mi_r2_scaled
-
-    @property
-    def prod_r2_scaled(self) -> Node:
-        return Tables(self.device).base_change(self._removed_ring, self._dst).prod_r2_scaled
-
-    @cached_property
     def inv_prod_mont(self) -> Node:
-        host = _host_inv_prod_mont(self._removed_ring.moduli, self._dst.moduli, self._dst.dtype)
-        return _to_device(self.device, host, self._dst.dtype)
+        return ring(self.dst).encoded_inverse(self.removed.q)
 
 
 def _tree_node_type(dtype: DType) -> type[ctypes.Structure]:
-    match dtype:
-        case dtypes.int8:
-            ctype = ctypes.c_int8
-        case dtypes.int16:
-            ctype = ctypes.c_int16
-        case dtypes.int32:
-            ctype = ctypes.c_int32
-        case _:
-            raise ValueError(f"unsupported dtype {dtype}")
+    ctype = {dtypes.int8: ctypes.c_int8, dtypes.int16: ctypes.c_int16, dtypes.int32: ctypes.c_int32}.get(dtype)
+    if ctype is None:
+        raise ValueError(f"unsupported dtype {dtype}")
 
     class TreeNode(ctypes.Structure):
         _fields_ = [("split_point", ctypes.c_uint32), ("children", ctype * 3)]
@@ -617,17 +317,10 @@ class TreeNodeEncoder:
         return self.struct.from_buffer_copy(bytes[offset : offset + self.node_size])
 
 
-@dataclass(frozen=True, slots=True)
-class DiscreteGaussianPlan:
-    base_sampler_table: Node
-    sample_combination_table: Node | None
-    base_sample_dtype: DType
+class DiscreteGaussianTables:
+    """Sampling tree and combination weights for a discrete Gaussian, built on first use.
 
-
-class DistTables:
-    """Precomputed ternary tree for random number generation using Knuth-Yao sampling.
-
-    Each node of the tree contains a 32-bit value.  The generator will
+    Each node of the Knuth-Yao tree contains a 32-bit value.  The generator will
     consume 32 uniform random bits and check whether these bits are less than,
     equal to, or greater than this value.  It will then either produce an
     output or move on to another node.  If the two values were equal,
@@ -682,7 +375,54 @@ class DistTables:
     _MULTI_DISCRETE_GAUSSIAN_Z_BOUND_FACTOR = _MULTI_DISCRETE_GAUSSIAN_Z_ESTIMATE_FACTOR * _mp.sqrt(2)
     del _DISCRETE_GAUSSIAN_SMALL_STDEV_INV
 
-    __slots__ = ("_device", "__dict__")
+    def __init__(self, stdev: Fraction):
+        # If the standard deviation is large, we use Lemma 5.1 of
+        # https://eprint.iacr.org/2017/259.pdf to repeatedly approximate a
+        # discrete gaussian distribution by a linear combination of two
+        # discrete gaussian distributions with smaller standard deviation,
+        # until the standard deviation is small enough to use Knuth-Yao sampling.
+        #
+        # Unlike Algorithm 2 in the paper, we do not have a fixed small
+        # standard deviation.  Instead, we choose the small standard deviation
+        # by working backwards from `stdev`, choosing the largest allowed value
+        # of the linear combination parameter z at each step.
+        base_stdev = self._mp.mpmathify(stdev)
+        z_values = []
+        while (size := self._cdf_len(base_stdev)) > self._DISCRETE_GAUSSIAN_MAX_TABLE_SIZE:
+            z, base_stdev = self._large_discrete_gaussian_z(base_stdev)
+            z_values.append(z)
+        self._base_stdev = base_stdev
+        self._base_size = size
+        self._z_values = tuple(z_values)
+
+    @cached_property
+    def max_coefficient(self) -> int:
+        """Upper bound on the magnitude of a sampled coefficient."""
+        # Each combination z*x + (z-1)*y multiplies the magnitude bound by 2*z-1.
+        return (self._base_size - 1) * prod(2 * z - 1 for z in self._z_values)
+
+    @property
+    def base_sample_dtype(self) -> DType:
+        if self._base_size <= 1 << 7:
+            return dtypes.int8
+        elif self._base_size <= 1 << 15:
+            return dtypes.int16
+        elif self._base_size <= 1 << 31:
+            return dtypes.int32
+        else:
+            raise ValueError("Table is too large")
+
+    @cached_property
+    def encoder(self) -> TreeNodeEncoder:
+        return TreeNodeEncoder(self.base_sample_dtype)
+
+    @cached_property
+    def base_sampler_table(self) -> Node:
+        return Node.table(dtypes.uint32, bytes(self._generate_tree()))
+
+    @cached_property
+    def sample_combination_table(self) -> Node | None:
+        return _table(np.array(self._z_values, dtype=np.uint64)) if self._z_values else None
 
     @classmethod
     def _large_discrete_gaussian_z(cls, stdev: mpmath.MpfType) -> tuple[int, mpmath.MpfType]:
@@ -702,87 +442,24 @@ class DistTables:
         raise AssertionError("Failed to find a valid z")
 
     @classmethod
-    def _discrete_gaussian_base_stdev_and_z_values(cls, stdev: Fraction) -> tuple[mpmath.MpfType, list[int]]:
-        # If the standard deviation is large, we use Lemma 5.1 of
-        # https://eprint.iacr.org/2017/259.pdf to repeatedly approximate a
-        # discrete gaussian distribution by a linear combination of two
-        # discrete gaussian distributions with smaller standard deviation,
-        # until the standard deviation is small enough to use Knuth-Yao sampling.
-        #
-        # Unlike Algorithm 2 in the paper, we do not have a fixed small
-        # standard deviation.  Instead, we choose the small standard deviation
-        # by working backwards from `stdev`, choosing the largest allowed value
-        # of the linear combination parameter z at each step.
-        base_stdev = cls._mp.mpmathify(stdev)
-        z_values = []
-        while cls._discrete_gaussian_cdf_len(base_stdev) > cls._DISCRETE_GAUSSIAN_MAX_TABLE_SIZE:
-            z, base_stdev = cls._large_discrete_gaussian_z(base_stdev)
-            z_values.append(z)
-        return (base_stdev, z_values)
-
-    @classmethod
-    @cache
-    def gaussian_max_coefficient(cls, stdev: Fraction) -> int:
-        """Upper bound on the magnitude of a sampled coefficient."""
-        base, weights = cls._discrete_gaussian_base_stdev_and_z_values(stdev)
-        # Each combination z*x + (z-1)*y multiplies the magnitude bound by 2*z-1.
-        return (cls._discrete_gaussian_cdf_len(base) - 1) * prod(2 * z - 1 for z in weights)
-
-    @classmethod
-    def _discrete_gaussian_dtype(cls, cdf_len: int) -> DType:
-        if cdf_len <= 1 << 7:
-            return dtypes.int8
-        elif cdf_len <= 1 << 15:
-            return dtypes.int16
-        elif cdf_len <= 1 << 31:
-            return dtypes.int32
-        else:
-            raise ValueError("Table is too large")
-
-    @cache
-    def discrete_gaussian(self, stdev: Fraction) -> DiscreteGaussianPlan:
-        base_stdev, z_values = self._discrete_gaussian_base_stdev_and_z_values(stdev)
-        tree_table, base_sample_dtype = self._discrete_gaussian_base(base_stdev)
-        z_table = _to_device(self.device, np.array(z_values, dtype=np.uint64), dtypes.uint64) if z_values else None
-        return DiscreteGaussianPlan(base_sampler_table=tree_table, sample_combination_table=z_table, base_sample_dtype=base_sample_dtype)
-
-    @classmethod
-    def _discrete_gaussian_cdf_len(cls, stdev: mpmath.MpfType):
+    def _cdf_len(cls, stdev: mpmath.MpfType) -> int:
         return int(cls._mp.ceil(cls._DISCRETE_GAUSSIAN_CUTOFF_NUM_STDEVS * stdev))
 
-    @classmethod
-    def _discrete_gaussian_cdf(cls, stdev: mpmath.MpfType) -> list[mpmath.MpfType]:
-        upper_bound = cls._discrete_gaussian_cdf_len(stdev)
-        factor = 1 / (2 * stdev * stdev)
+    def _cdf(self) -> list[mpmath.MpfType]:
+        factor = 1 / (2 * self._base_stdev * self._base_stdev)
         # Zero gets half the weight because the sampler chooses the sign separately.
-        weights = (cls._mp.mpf("0.5") if n == 0 else cls._mp.exp(-n * n * factor) for n in range(upper_bound))
+        weights = (self._mp.mpf("0.5") if n == 0 else self._mp.exp(-n * n * factor) for n in range(self._base_size))
         cumulative = list(itertools.accumulate(weights))
         total = cumulative[-1]
         return [value / total for value in cumulative]
 
-    def _discrete_gaussian_base(self, stdev: mpmath.MpfType) -> tuple[Node, DType]:
-        if stdev <= 0:
-            raise ValueError(f"expected positive stdev, got {stdev}")
-        cdf = self._discrete_gaussian_cdf(stdev)
-        dtype = self._discrete_gaussian_dtype(len(cdf))
-        tree = self._generate_tree(cdf, self.MAX_DEPTH, TreeNodeEncoder(dtype))
-        return _to_device(self.device, tree, dtype=dtypes.uint32), dtype
-
-    def __init__(self, device: str):
-        self._device = device
-
-    @property
-    def device(self) -> str:
-        return self._device
-
-    @classmethod
-    def _generate_tree(cls, cdf: list[mpmath.MpfType], max_depth: int, encoder: TreeNodeEncoder) -> bytearray:
-        precision = 32 * max_depth
+    def _generate_tree(self) -> bytearray:
+        precision = 32 * self.MAX_DEPTH
         total = 1 << precision
-        cuts = [int(p * total) for p in cdf]
+        cuts = [int(p * total) for p in self._cdf()]
         end = bisect.bisect_left(cuts, total)
         if not end:
-            return encoder.pack_node(0, (0, 0, 0))
+            return self.encoder.pack_node(0, (0, 0, 0))
 
         queue = deque([(0, end, precision - 32)])
         tree = bytearray()
@@ -808,5 +485,11 @@ class DistTables:
             left = child(start, first, shift)
             equal = child(first, after, shift - 32) if shift else after
             right = child(after, end, shift)
-            tree += encoder.pack_node(prefix & 0xFFFFFFFF, (left, equal, right))
+            tree += self.encoder.pack_node(prefix & 0xFFFFFFFF, (left, equal, right))
         return tree
+
+
+ring = cache(RingTables)
+base_change = cache(BaseChangeTables)
+rescale = cache(RescaleTables)
+discrete_gaussian = cache(DiscreteGaussianTables)

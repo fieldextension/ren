@@ -124,9 +124,9 @@ class DiscreteGaussian(PolyDistWithBounds):
             raise ValueError("Gaussian standard deviation must be positive")
 
     def coeff_1_norm_bound(self) -> int:
-        from ren.tables import DistTables
+        from ren import tables
 
-        return self.n * DistTables.gaussian_max_coefficient(self.stdev)
+        return self.n * tables.discrete_gaussian(self.stdev).max_coefficient
 
     def coeff_inf_norm_bound(self) -> float:
         return STD_DEVS_FOR_128_BIT_SECURITY * float(self.stdev)

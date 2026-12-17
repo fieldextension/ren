@@ -6,13 +6,13 @@ import numpy as np
 import pytest
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
 
+from ren import tables
 from ren.device import Device
 from ren.dtype import dtypes
 from ren.backends.python.random import _chacha_blocks, _reduce_uniform_blocks, _sample_one
 from ren.poly import Poly
 from ren.polydist import DiscreteGaussian, SparseTernary, Ternary, UniformBounded, UniformModQ
 from ren.random import ChaChaRng
-from ren.tables import DistTables, TreeNodeEncoder
 from tests.utils import mixed_prime_ring
 
 
@@ -158,17 +158,16 @@ def test_random_polynomial_known_answer(dtype, dist, expected):
 
 
 def test_gaussian_cdf_boundaries():
-    cdf = DistTables._discrete_gaussian_cdf(DistTables._mp.mpf(16) / 5)
-    encoder = TreeNodeEncoder(dtypes.int8)
-    tree = memoryview(DistTables._generate_tree(cdf, DistTables.MAX_DEPTH, encoder))
+    gaussian = tables.discrete_gaussian(Fraction(16, 5))
+    tree = gaussian.base_sampler_table.as_typed_buffer().cast("B")
     # At sigma = 3.2 the last magnitude in the sampling range is 45.
-    largest_draw = np.full(DistTables.MAX_DEPTH + 1, 0xFFFFFFFF, dtype=np.uint32)
-    assert abs(_sample_one(tree, largest_draw, encoder)) == 45
+    largest_draw = np.full(gaussian.MAX_DEPTH + 1, 0xFFFFFFFF, dtype=np.uint32)
+    assert abs(_sample_one(tree, largest_draw, gaussian.encoder)) == 45
 
-    precision = 32 * DistTables.MAX_DEPTH
-    cuts = [int(p * (1 << precision)) for p in cdf[:-1]]
+    precision = 32 * gaussian.MAX_DEPTH
+    cuts = [int(p * (1 << precision)) for p in gaussian._cdf()[:-1]]
     for cut in cuts:
         for value in (cut - 1, cut):
             words = [(value >> shift) & 0xFFFFFFFF for shift in range(precision - 32, -1, -32)]
-            result = _sample_one(tree, np.array([*words, 0], dtype=np.uint32), encoder)
+            result = _sample_one(tree, np.array([*words, 0], dtype=np.uint32), gaussian.encoder)
             assert abs(result) == bisect_right(cuts, value)

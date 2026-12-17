@@ -2,17 +2,41 @@ import shutil
 
 import pytest
 
+from ren import tables
 from ren.backends.c.compiler import CCompiler
 from ren.context import Context
 from ren.device import Device
 from ren.dtype import dtypes
+from ren.engine.realize import link_linear, run_linear
 from ren.ir import Op
 from ren.ir.node import Node
 from ren.poly import Poly
 
-from tests.utils import eval_scalar, mixed_prime_ring, neg_convolve_naive, rand_int_arr
+from tests.utils import _ring, eval_scalar, mixed_prime_ring, neg_convolve_naive, rand_int_arr
 
 pytestmark = pytest.mark.skipif(shutil.which(CCompiler().args[0]) is None, reason="requires a C compiler")
+
+
+def test_shared_table_view_links_on_each_consuming_device():
+    ring = _ring(16, [27] * 3)
+    primes = tables.ring(ring).primes
+    coeffs = list(range(ring.n))
+    x, y = (Poly(coeffs, ring[1:], device=device) for device in ("c", "python"))
+    body, bindings = x.export(y)
+    linear = Poly.compile(body)
+    view = tables.ring(ring[1:]).primes
+    assert view.storage_base is primes
+    assert {call.device for call in linear.src if view in call.inputs} == {"c", "python"}
+
+    linked = link_linear(linear, bindings)
+    again = link_linear(linear, bindings)
+    for before, first, second in zip(linear.src, linked.src, again.src, strict=True):
+        if view in before.inputs:
+            slot = before.inputs.index(view)
+            assert first.inputs[slot].device == before.device
+            assert first.inputs[slot].storage_base is second.inputs[slot].storage_base
+    run_linear(linked)
+    assert list(x) == list(y) == coeffs
 
 
 def test_disabled_cache_leaves_cache_dir_untouched(tmp_path):
