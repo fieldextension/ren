@@ -5,6 +5,14 @@ from ren.poly import Poly
 from tests.utils import large_prime_ring
 
 
+def test_export_independent_of_input_allocation_order():
+    ring = large_prime_ring(4)
+    a, b = (Poly([v] * ring.n, ring).realize() for v in (2, 3))
+    first, _ = (a + b).export(a - b)
+    second, _ = (b + a).export(b - a)
+    assert first is second
+
+
 def test_export_shared_capture_across_calls():
     ring = large_prime_ring(4)
     x, weight, replacement = (Poly([i] * ring.n, ring).realize() for i in (1, 2, 5))

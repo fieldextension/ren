@@ -33,6 +33,9 @@ def mont_reduce(product: Node, p: Node, p_inv: Node) -> Node:
 
 def mont_mul(a: Node, b: Node, p: Node, p_inv: Node) -> Node:
     """a * b / R mod p for a*b < p*R and p < R/2, where R = 2^word_bits."""
+    # Order the operands so a*b and b*a share one product within the kernel.
+    if b.tuplize < a.tuplize:
+        a, b = b, a
     wide = dtypes.uint64 if a.dtype is dtypes.uint32 else dtypes.uint128
     return mont_reduce(a.cast(wide) * b.cast(wide), p, p_inv)
 

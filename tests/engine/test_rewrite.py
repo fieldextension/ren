@@ -750,21 +750,11 @@ class TestCanonicalization:
         assert f0.tuplize != f1.tuplize
         assert (f0.tuplize < f1.tuplize) or (f0.tuplize > f1.tuplize)
 
-    def test_commutative_dedup(self):
-        """a + b and b + a should become the same node after canonicalization."""
-        a, b = _dummy(), _dummy()
-
-        c = a + b
-        d = b + a
-
-        # Before rewrite, they're different nodes
-        assert c is not d
-
-        c_rewritten = rewrite(c, algebraic)
-        d_rewritten = rewrite(d, algebraic)
-
-        # After canonicalization, they should be the same node (cache dedup)
-        assert c_rewritten is d_rewritten
+    def test_commutative_index_dedup(self):
+        i, j = Node.range(8, 0), Node.range(8, 1)
+        a, b = i + j, j + i
+        assert a is not b
+        assert rewrite(a, algebraic) is rewrite(b, algebraic)
 
     def test_double_mul_neg_one(self):
         """(x * -1) * -1 should simplify to x via general rules."""
