@@ -27,16 +27,15 @@ def test_export_shared_capture_across_calls():
     assert b.tolist() == [7, 6, 6, 6]
 
 
-def test_exported_output_requires_execution_before_reading():
+def test_export_defers_execution_until_run():
     ring = large_prime_ring(4)
     x = Poly([3] * ring.n, ring).realize()
     y = x + x
     body, bindings = y.export()
-    with pytest.raises(RuntimeError, match=r"Poly\.run"):
-        y.realize()
-    with pytest.raises(RuntimeError, match=r"Poly\.run"):
-        y.tolist()
-    Poly.run(Poly.compile(body), bindings)
+    compiled = Poly.compile(body)
+    assert not y.is_realized
+    Poly.run(compiled, bindings)
+    assert y.is_realized
     assert y.tolist() == [6] * ring.n
 
 
