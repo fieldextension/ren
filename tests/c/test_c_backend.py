@@ -10,7 +10,7 @@ from ren.ir import Op
 from ren.ir.node import Node
 from ren.poly import Poly
 
-from tests.utils import eval_scalar, mixed_prime_ring, rand_int_arr
+from tests.utils import eval_scalar, mixed_prime_ring, neg_convolve_naive, rand_int_arr
 
 pytestmark = pytest.mark.skipif(shutil.which(CCompiler().args[0]) is None, reason="requires a C compiler")
 
@@ -70,3 +70,11 @@ def test_from_rns(dtype):
     coeffs = [-half, -1, 0, half]
     poly = Poly(coeffs, ring, device="python").realize().to("c")
     assert poly.to_centered_list() == coeffs
+
+
+@pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
+def test_poly_product(dtype):
+    ring = mixed_prime_ring(16, dtype)
+    a, b = rand_int_arr(size=16, bound=ring.q), rand_int_arr(size=16, bound=ring.q)
+    product = Poly(a, ring, device="c") * Poly(b, ring, device="c")
+    assert product.tolist() == neg_convolve_naive(a, b, n=16, q=ring.q)
