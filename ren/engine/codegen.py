@@ -6,8 +6,9 @@ from ren.dtype import DType, dtypes
 from ren.engine import rules
 from ren.engine.pattern import rewrite
 from ren.ir import Node, Op, spec
-from ren.ir.call import get_output_slots, iteration_size, kernel_params, linearize
+from ren.ir.call import get_output_slots, kernel_params
 from ren.ir.node import ProgramInfo
+from ren.ir.ranges import iteration_size, range_scopes
 
 
 def lower_calls(linear: Node) -> Node:
@@ -76,3 +77,36 @@ def lower_kernel(kernel: Node, supported: frozenset[DType]) -> Node:
     if not {n.dtype for n in nodes} <= supported | {dtypes.weakint, dtypes.void}:
         raise ValueError("Unsupported kernel dtype")
     return kernel
+
+
+def linearize(sink: Node) -> tuple[Node, ...]:
+    """Order a kernel so that the body of each loop lies between its RANGE and its END.
+
+    A node is placed in the innermost loop it runs in, so a value that depends
+    only on outer loops is computed outside the inner ones. Nodes of the same
+    block keep their dependency order. A kernel without loops keeps its toposort.
+    """
+    nodes = tuple(sink.toposort())
+    if not any(node.op is Op.RANGE for node in nodes):
+        return nodes
+    ranges, ends = range_scopes(nodes)
+
+    # The END stands for its whole loop in the enclosing block.
+    items: dict[Node | None, list[Node]] = {loop: [] for loop in (None, *ends)}
+    for node in nodes:
+        if node.op is not Op.RANGE:
+            # The innermost active range closes first.
+            loop = min(ranges[node], key=ends.__getitem__, default=None)
+            items[loop].append(node)
+
+    order: list[Node] = []
+
+    def emit(loop: Node | None) -> None:
+        for node in items[loop]:
+            if node.op is Op.END:
+                order.append(node.src[1])
+                emit(node.src[1])
+            order.append(node)
+
+    emit(None)
+    return tuple(order)

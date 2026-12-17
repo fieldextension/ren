@@ -10,9 +10,9 @@ import ren.montgomery as mont
 from ren.allocator import Allocator, BufferSpec
 from ren.backend import Backend
 from ren.dtype import DType, dtypes, to_np_dtype
+from ren.engine.codegen import linearize
 from ren.engine.pattern import pat, rules
 from ren.ir import Node, Op
-from ren.ir.call import linearize
 from ren.backends.python.random import rand
 from ren.random import ChaChaRng
 from ren.ring import RingSpec
