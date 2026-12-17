@@ -2,7 +2,9 @@ from collections import deque
 from collections.abc import Callable, Sequence
 from typing import Any, Protocol
 
+from ren.backend import GraphRunner
 from ren.buffer import Buffer
+from ren.context import DEBUG, GRAPH
 from ren.device import Device
 from ren.engine.codegen import lower_calls, to_program
 from ren.engine.memory import plan_memory
@@ -106,6 +108,24 @@ def bind_extern(node: Node, bindings: Sequence[Node]) -> Node | None:
 def link_linear(linear: Node, bindings: Sequence[Node] = ()) -> Node:
     """Bind external storage and give each arena its own buffer."""
     return linear.map(lambda n: bind_alloc(n) if n.op is Op.ALLOC else bind_extern(n, bindings))
+
+
+def make_graph(linear: Node, bindings: list[Buffer]) -> GraphRunner | None:
+    """Build a replay graph for a linked schedule when its backend supports one."""
+    if not GRAPH or not linear.src:
+        return None
+    devices = {call.device for call in linear.src}
+    if len(devices) != 1:
+        if DEBUG >= 1:
+            print(f"graph runner: rejected, multi-device {devices}")
+        return None
+    graph = Device[devices.pop()].graph
+    try:
+        return graph(linear, bindings) if graph is not None else None
+    except (ValueError, RuntimeError) as exc:
+        if DEBUG >= 1:
+            print(f"graph runner: rejected, {exc}")
+        return None
 
 
 def run_call(call: Node, bindings: Sequence[Buffer] = ()) -> None:

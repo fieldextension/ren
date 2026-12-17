@@ -1,5 +1,6 @@
 import ctypes
 import os
+import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import cache
@@ -51,6 +52,7 @@ class CUDABackend(Backend):
     device: str
     graph = CUDAQueueGraphRunner
     _all_backends: ClassVar[list[CUDABackend]] = []
+    _graphs: ClassVar[weakref.WeakSet[CUDAQueueGraphRunner]] = weakref.WeakSet()
 
     def __init__(self, device: str):
         device_id = int(device.split(":")[1]) if ":" in device else 0
@@ -144,8 +146,10 @@ class CUDABackend(Backend):
         self.copy_queue.synchronize()
 
     def finalize(self) -> None:
+        # Peer copies can use both contexts. Close all graphs before releasing either one.
+        for graph in list(self._graphs):
+            graph.close()
         try:
-            cuda.ctx_set_current(self.context)
             self.synchronize()
             self.allocator.free_cache()
             self.allocator.free_staging()

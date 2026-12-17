@@ -237,6 +237,7 @@ class CUDAQueueGraphRunner:
                 self._owned_signals.extend([self._entry_signal, self._exit_signal])
 
         self._device_bindings = tuple(idx for node, idx in self._binding_indices.items() if node.device.startswith("cuda:"))
+        self.backend._graphs.add(self)
 
     def _binding_index(self, binding: Node) -> int | None:
         if binding.storage_base.op is not Op.PARAM:
@@ -433,18 +434,10 @@ class CUDAQueueGraphRunner:
     def close(self) -> None:
         if self._closed:
             return
-        self._closed = True
+        cuda.ctx_push_current(self.backend.context)
         try:
-            cuda.ctx_push_current(self.backend.context)
-        except Exception:
-            # Context already destroyed (e.g. backend finalized first during shutdown).
-            # CUDA freed all context-owned resources; just prevent Signal.__del__ from
-            # trying to destroy already-freed events.
-            for sig in self._owned_signals:
-                sig._event = 0
-            self._owned_signals.clear()
-            return
-        try:
+            self._closed = True
+            self.backend._graphs.discard(self)
             self._destroy_graph()
             for sig in self._owned_signals:
                 _safe_destroy(sig, Signal.close)
