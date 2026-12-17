@@ -154,9 +154,7 @@ bufferize_to_store = rules([
 def _buffer_view(n: Node) -> Node | None:
     if n.view_offset is None:
         return None
-    src = n.src[0]
-    while src.op is Op.AS_RING:
-        src = src.src[0]
+    src = n.src[0].unwrap(Op.AS_RING)
     if not src.has_buffer_identity:
         return None
 

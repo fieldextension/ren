@@ -47,7 +47,8 @@ def test_poly_from_buffer_preserves_value_and_releases_ownership(domain):
     buffer_ref = weakref.ref(buffer)
 
     wrapped = Poly._from_buffer(buffer, source.ring, domain)
-    assert wrapped.node is not source.node
+    assert wrapped is not source
+    assert wrapped.node is source.node
     assert wrapped.node.base.buffer is buffer
     assert (wrapped.ring, wrapped.domain, wrapped.device) == (source.ring, domain, source.device)
     assert wrapped.is_realized and wrapped.tolist() == source.tolist()

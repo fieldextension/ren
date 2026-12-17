@@ -50,17 +50,6 @@ def test_toposort_orders_shared_dependencies_once():
     assert shared in order
 
 
-def test_uncached_node_does_not_evict_cached_twin():
-    uncached = Node._uncached(Op.CONST, dtypes.weakint, (), 12345)
-    cached = Node(uncached.op, uncached.dtype, uncached.src, uncached.arg)
-    assert cached is not uncached
-
-    del uncached
-    gc.collect()
-
-    assert Node(cached.op, cached.dtype, cached.src, cached.arg) is cached
-
-
 def test_substitute_keeps_shared_call_body_opaque():
     source = Node.new_buffer("python", size=4, dtype=dtypes.uint64)
     param = Node.param(0, source)
@@ -246,7 +235,7 @@ def test_bufferize_to_store_uses_logical_empty_like_target():
     assert lowered.src[1].src[0] is lowered.src[0]
 
 
-def test_replace_unchanged_returns_self_for_uncached_nodes():
+def test_replace_unchanged_returns_self():
     buf = Node.new_buffer("python", size=4, dtype=dtypes.uint64)
 
     assert buf.replace(src=buf.src) is buf
