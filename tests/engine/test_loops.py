@@ -47,7 +47,7 @@ def test_single_work_item_without_a_global_index(device):
     out, src = (_param(i, 1, dtypes.uint64, device) for i in range(2))
     zero = Node.const(0, dtypes.index)
     kernel = _sink(device, out.index(zero).store(src.index(zero).load() + 1))
-    assert to_program(kernel, Device[device].renderer).arg.threads == 1
+    assert to_program(kernel, Device.renderer_for(device)).arg.threads == 1
     np.testing.assert_array_equal(_run(kernel, device, [1, 1], dtypes.uint64, np.array([41])), [42])
 
 

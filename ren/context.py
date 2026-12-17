@@ -67,16 +67,11 @@ DEV = ContextVar("DEV", "")
 PROFILE = ContextVar("PROFILE", 0)
 # NVTX markers for nsys/Nsight integration (requires nvtx package).
 NVTX = ContextVar("NVTX", 0)
-# Emit source line-number info in compiled kernels (NVRTC --generate-line-info).
-# 1 = enabled, 0 = disabled (default).
-LINEINFO = ContextVar("LINEINFO", 0)
 # Set GRAPH=0 to replay JIT calls in order without building a CUDA graph.
 GRAPH = ContextVar("GRAPH", 1)
 # Maximum pointwise dot outputs per CUDA register tile; 0 disables fusion.
 DOT_TILE = ContextVar("DOT_TILE", 16)
 # Compiler cache: 1 = enabled (default), 0 = disabled.
 CCACHE = ContextVar("CCACHE", 1)
-# C compiler used by the C backend.
-CC = ContextVar("CC", "cc")
 # Cache directory for compiled CUDA kernels and other artifacts.
 CACHE_DIR = ContextVar("CACHE_DIR", str(Path.home() / ".cache" / "ren"))

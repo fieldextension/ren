@@ -1,4 +1,6 @@
 import shutil
+import subprocess
+from unittest.mock import patch
 
 import pytest
 
@@ -39,11 +41,14 @@ def test_shared_table_view_links_on_each_consuming_device():
     assert list(x) == list(y) == coeffs
 
 
-def test_disabled_cache_leaves_cache_dir_untouched(tmp_path):
+def test_compile_one_library_for_two_entry_points_without_disk_cache(tmp_path):
+    compiler = CCompiler()
+    source = "void first(void) {}\nvoid second(void) {}"
     cache_dir = tmp_path / "cache"
-    with Context(CCACHE=0, CACHE_DIR=str(cache_dir)):
-        lib = CCompiler().compile("int add(int a, int b) { return a + b; }")
-        assert lib.add(2, 3) == 5
+    with Context(CCACHE=0, CACHE_DIR=str(cache_dir)), patch("subprocess.run", wraps=subprocess.run) as cc:
+        compiler.compile(source, "first")
+        compiler.compile(source, "second")
+    assert cc.call_count == 1
     assert not cache_dir.exists()
 
 

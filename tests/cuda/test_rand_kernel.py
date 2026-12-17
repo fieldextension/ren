@@ -9,12 +9,12 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
 
 from ren.backends.cuda import api as cuda_api
 from ren.backends.cuda.compiler import CUDACompiler
-from ren.backends.cuda.kernels import get_headers, load_kernel
+from ren.backends.cuda.kernels import load_kernel
 from tests.utils import rand_int_arr
 
 
 def _run_ren_random_chacha(key: np.ndarray, stream_id: int, n_blocks: int) -> bytes:
-    compiler = CUDACompiler(cuda_api.get_arch(0), headers=get_headers())
+    compiler = CUDACompiler(cuda_api.get_arch(0))
     cubin, lowered_name = compiler.compile(load_kernel("rand.cu"), "ren_random_chacha")
     module = cuda_api.module_load_data(cubin)
     func = cuda_api.module_get_function(module, lowered_name)

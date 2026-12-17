@@ -8,7 +8,9 @@ CUDA execution requires Linux, an NVIDIA GPU, and CUDA Toolkit 12.9.2 or newer.
 uv run main.py
 ```
 
-Ren selects CUDA when available, otherwise the Python reference backend. To choose explicitly, set `DEV=python` or `DEV=cuda`; use `DEV=cuda:1` to select a specific GPU.
+Ren selects CUDA when available, otherwise the Python reference backend. To choose explicitly, set `DEV=python` or `DEV=cuda`. Use `DEV=cuda:1` to select a specific GPU.
+
+To compile an exported computation without a GPU, specify the target architecture, for example `DEV=cuda::sm_120`. Creating a CUDA random stream still requires a GPU to upload its key.
 
 The example computes `x**2 + x + 1` on encrypted inputs. The decrypted result should be close to `[3.0, 7.0, 13.0]`. It uses the default CKKS parameters with bootstrapping disabled.
 

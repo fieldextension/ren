@@ -4,7 +4,7 @@ from ren import realize
 from ren.poly import Poly
 from ren.ir import Op
 from ren.ckks import LinearTransform, Plaintext, SparseMatrix, encrypt, keygen
-from tests.utils import large_prime_ring, rand_int_arr, neg_convolve
+from tests.utils import cuda_function, large_prime_ring, rand_int_arr, neg_convolve
 from tests.ckks.params import small_params
 
 
@@ -63,7 +63,7 @@ class TestPolyTo:
 
 
 @pytest.mark.requires_multi_gpu
-def test_compile_loads_the_module_into_its_own_context(multi_gpu):
+def test_load_module_into_its_own_context(multi_gpu):
     """Compile with the other context current, then launch in the backend's own context."""
     from ren.backends.cuda import api as cuda
     from ren.backends.cuda.backend import CUDABackend
@@ -73,9 +73,9 @@ def test_compile_loads_the_module_into_its_own_context(multi_gpu):
     assert isinstance(backend, CUDABackend) and isinstance(other, CUDABackend)
     source = "__attribute__((global)) void ren_test_noop() {}"
 
-    other_func = other._compile(source, "ren_test_noop")
+    other_func = cuda_function(other, source, "ren_test_noop")
     cuda.ctx_set_current(other.context)
-    func = backend._compile(source, "ren_test_noop")
+    func = cuda_function(backend, source, "ren_test_noop")
     assert func != other_func
 
     cuda.ctx_set_current(backend.context)

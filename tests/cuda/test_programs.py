@@ -7,11 +7,10 @@ import pytest
 
 from ren import prof
 from ren.context import Context
-from ren.backends.cuda import lowering
 from ren.backends.cuda.renderer import CUDARenderer
 from ren.device import Device
 from ren.dtype import dtypes
-from ren.engine.codegen import to_program
+from ren.engine.codegen import render_kernel
 from ren.engine.realize import compile_linear
 from ren.ir import Node, Op
 from ren.ir.node import KernelInfo, ParamArg, ToRingArg, ToRnsArg
@@ -28,8 +27,10 @@ RING = _ring(N, [31, 31, 31, 31])
 
 @pytest.fixture
 def cuda_renderer(monkeypatch):
-    backend = Mock(call_lowering=lowering.call_lowering("sm_120"), renderer=CUDARenderer())
-    monkeypatch.setitem(Device._backends, "cuda:0", backend)
+    renderer = CUDARenderer("sm_120")
+    renderer.compiler = Mock()
+    renderer.compiler.compile.return_value = (b"image", b"symbol")
+    monkeypatch.setattr(Device, "renderer_for", Mock(return_value=renderer))
 
 
 def _param(slot: int, dtype, size: int) -> Node:
@@ -62,7 +63,8 @@ def _generated() -> Node:
 
 def test_generated_program():
     body = _generated()
-    program = to_program(body, CUDARenderer())
+    with Context(DEV="cuda::sm_120"):
+        program = render_kernel(body, Device.renderer_for(Device.DEFAULT))
     sink, source = program.src
     assert (program.op, sink.op, source.op) == (Op.PROGRAM, Op.SINK, Op.SOURCE)
     assert tuple(p.arg.slot for p in program.arg.params) == (0, 1, 2) and program.arg.outs == (0,)
@@ -104,7 +106,7 @@ def test_to_ring_generates_one_thread_per_coefficient(target, mode, cuda_rendere
     ring = RING[:2]
     body = _specialized(Op.TO_RING, ring, arg=ToRingArg(target, mode), out_size=target.storage_size)
     (call,) = _lower(body)
-    sink, source = call.body.src
+    sink, source, _ = call.body.src
     assert call.inputs == kernel_params(body.toposort())
     assert set(call.body.arg.outs) == {0} and call.body.arg.threads == N
     assert len(sink.src) == len(target.moduli)
@@ -151,4 +153,4 @@ def test_profile_uses_kernel_entry_point(body, monkeypatch, cuda_renderer):
     monkeypatch.setattr(prof, "cpu_events", events)
     with Context(PROFILE=1):
         (call,) = _lower(body)
-    assert [event.name for event in events if event.name.startswith("make_kernel:")] == [f"make_kernel:{call.body.src[0].arg.name}"]
+    assert [event.name for event in events if event.name.startswith("compile:")] == [f"compile:{call.body.src[0].arg.name}"]

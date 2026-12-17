@@ -5,10 +5,10 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Dict, NewType, TYPE_CHECKING, TypeGuard, overload
 
-from ren.context import DEV, DEBUG
+from ren.context import DEBUG, DEV
 
 if TYPE_CHECKING:
-    from ren.backend import Backend
+    from ren.backend import Backend, Renderer
     from ren.backends.cuda.backend import CUDABackend
 
 
@@ -33,10 +33,15 @@ class _DeviceRegistry:
     @property
     def _override(self) -> str | None:
         """Explicit device from the current scope or DEV, without detection."""
-        scoped = self._scoped_default.get()
-        if scoped is not None:
-            return scoped
-        return self._canonicalize(DEV.value) if DEV.value else None
+        return self._scoped_default.get() or self._target(DEV.value)[0]
+
+    @functools.cache
+    def _target(self, value: str) -> tuple[str | None, str]:
+        """DEV=cuda:1 selects a GPU. DEV=cuda::sm_120 sets the compilation target without probing a GPU."""
+        name, sep, arch = value.strip().lower().partition("::")
+        if sep and (name != "cuda" or not arch):
+            raise ValueError(f"Invalid CUDA target {value!r}")
+        return self._canonicalize(name) if name else None, arch
 
     @functools.cached_property
     def _select_device(self) -> str:
@@ -99,6 +104,21 @@ class _DeviceRegistry:
             if DEBUG >= 1:
                 print(f"backend created: device={key}")
         return self._backends[key]
+
+    def renderer_for(self, name: str) -> Renderer:
+        """Only open a device if we need to discover its architecture."""
+        device = self._canonicalize(name)
+        if self.is_cuda(device):
+            from ren.backends.cuda.renderer import cuda_renderer
+
+            _, arch = self._target(DEV.value)
+            return cuda_renderer(arch or self[device].arch, debug=DEBUG >= 1)
+        if device == "c":
+            from ren.backends.c.renderer import renderer
+        else:
+            from ren.backends.python import renderer
+
+        return renderer
 
     def _create_backend(self, key: str) -> Backend:
         if key == "python":

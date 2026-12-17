@@ -17,7 +17,7 @@ def _signature(source: str, name: str) -> list[str]:
 
 def assert_matches_signature(call: Node) -> None:
     assert call.op is Op.CALL and call.body.op is Op.PROGRAM
-    sink, source = call.body.src
+    sink, source = call.body.src[:2]
     outs = call.body.arg.outs
     outputs = {call.inputs[slot] for slot in outs}
     assert sink.op is Op.SINK and source.op is Op.SOURCE

@@ -1,4 +1,4 @@
-import ctypes
+from functools import cache
 import hashlib
 import os
 from pathlib import Path
@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 
-from ren.context import CACHE_DIR, CC, CCACHE
+from ren.context import CACHE_DIR, CCACHE, getenv
 
 
 class CCompiler:
@@ -19,7 +19,7 @@ class CCompiler:
     """
 
     def __init__(self) -> None:
-        self.args = [*shlex.split(CC.value), "-shared", "-fPIC", "-O2", "-x", "c", "-"]
+        self.args = [*shlex.split(getenv("CC", "cc")), "-shared", "-fPIC", "-O2", "-x", "c", "-"]
 
     def _cache_path(self, src: str) -> Path:
         key = "\0".join([sys.platform, platform.machine(), *self.args, src])
@@ -33,15 +33,19 @@ class CCompiler:
             raise RuntimeError(f"C compilation failed:\n{result.stderr.decode()}")
         return out
 
-    def compile(self, src: str) -> ctypes.CDLL:
-        """Compile C source and load the resulting shared library."""
+    def compile(self, src: str, name: str) -> bytes:
+        """Compile all entry points in the source into one shared library."""
+        return self._compile_library(src)
+
+    @cache
+    def _compile_library(self, src: str) -> bytes:
         if not CCACHE:
             with tempfile.TemporaryDirectory() as tmp:
-                return ctypes.CDLL(self._compile(src, tmp))
+                return self._compile(src, tmp).read_bytes()
 
         path = self._cache_path(src)
         if not path.exists():
             path.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
                 os.replace(self._compile(src, tmp), path)
-        return ctypes.CDLL(path)
+        return path.read_bytes()

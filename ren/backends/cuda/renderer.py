@@ -1,9 +1,14 @@
+from functools import cache
+
 from ren.dtype import dtypes
 from ren.engine.pattern import pat, rules
 from ren.ir import Op
 from ren.ir.ranges import iteration_size
 from ren.ir.node import Node
 from ren.renderer.cstyle import CStyleRenderer, cstyle_rules
+
+from . import lowering
+from .compiler import CUDACompiler
 
 
 _THREAD_IDX_1D = "blockIdx.x * blockDim.x + threadIdx.x"
@@ -21,6 +26,10 @@ class CUDARenderer(CStyleRenderer):
         + cstyle_rules
     )
 
+    def __init__(self, arch: str, *, debug: bool = False):
+        self.compiler = CUDACompiler(arch, debug=debug)
+        self.call_lowering = lowering.call_lowering(arch)
+
     def render(self, nodes: tuple[Node, ...]) -> str:
         sink = nodes[-1]
         tables, params, lines = self.render_body(nodes)
@@ -34,3 +43,6 @@ class CUDARenderer(CStyleRenderer):
             *(f"  {line}" for line in lines),
             "}\n",
         ])
+
+
+cuda_renderer = cache(CUDARenderer)

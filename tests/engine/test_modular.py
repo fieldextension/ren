@@ -66,7 +66,7 @@ def test_modular_lowering_executes_mixed_prime_arithmetic(dtype):
     values = [(a + b).mod_reduce(None), (a - b).mod_reduce(None), (a * b).mod_reduce(None), (-a).mod_reduce(None)]
     ast = Node.sink(*(slot.index(idx).store(value) for slot, value in zip(slots, values))).replace(arg=KernelInfo(device, ring, Domain.NTT))
     backend = Device[device]
-    lowered = lower_kernel(ast, backend.renderer.supported_dtypes)
+    lowered = lower_kernel(ast, Device.renderer_for(device).supported_dtypes)
     assert all(n.op is not Op.MOD_REDUCE for n in lowered.toposort())
     np_dtype = dtype.fmt
     xs = [v for p in ring.moduli for v in ([0, 1, p - 1, p - 2] * 32)]

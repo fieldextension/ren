@@ -70,9 +70,9 @@ def test_memory_planner_optimizes_scheduled_intermediates():
     assert any(buf.base is not buf for buf in buffers)
 
 
-def test_jit_plans_scratch_introduced_by_backend_calls(monkeypatch):
+def test_jit_plans_scratch_introduced_by_call_lowering(monkeypatch):
     ring = large_prime_ring(4)
-    backend = Device["python"]
+    renderer = Device.renderer_for("python")
 
     def expand(kernel, out, src):
         scratch = Node.alloc(out.device, out.size, out.dtype)
@@ -80,7 +80,7 @@ def test_jit_plans_scratch_introduced_by_backend_calls(monkeypatch):
         return Node(Op.LINEAR, src=(transform, src.copy_to_device(out.device).call(out, scratch)))
 
     pattern = pat.kernel.sink(pat.out(Op.PARAM).store(pat(Op.NTT, (pat.src(Op.PARAM),))))
-    monkeypatch.setattr(backend, "call_lowering", rules([(pattern, expand)]))
+    monkeypatch.setattr(renderer, "call_lowering", rules([(pattern, expand)]))
     step = ren.jit(lambda x: x.ntt(), prune=True)
     for values in ([1, 2, 3, 4], [4, 3, 2, 1]):
         result = step(Poly(values, ring, device="python"))

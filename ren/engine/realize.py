@@ -69,11 +69,7 @@ def compile_linear(linear: Node) -> Node:
 def _compile_call(call: Node) -> Node:
     if call.body.op is Op.COPY:
         return call
-    backend = Device[call.device]
-    program = to_program(call.body, backend.renderer)
-    with trace(f"make_kernel:{program.src[0].arg.name}", device=call.device):
-        backend.make_kernel(program)
-    return program.call(*call.inputs)
+    return to_program(call.body, Device.renderer_for(call.device)).call(*call.inputs)
 
 
 def compile_programs(linear: Node) -> Node:

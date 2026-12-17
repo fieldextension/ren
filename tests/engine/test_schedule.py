@@ -1075,7 +1075,7 @@ def test_execution_uses_bound_outputs_without_return_values(device, op):
     assert run_linear(Node(Op.LINEAR)) is None
 
 
-def test_kernel_is_lowered_and_compiled_once(monkeypatch):
+def test_kernel_is_lowered_once_and_loaded_on_first_run(monkeypatch):
     from unittest.mock import patch
 
     from ren.backends import python
@@ -1084,15 +1084,18 @@ def test_kernel_is_lowered_and_compiled_once(monkeypatch):
 
     ring = RingSpec(n=4, moduli=(17,))
     source = Poly([1, 2, 3, 4], ring, device="python").realize()
-    linear = schedule_for((source + 1).node)
+    body, bindings = (source + 1).export()
 
     monkeypatch.setitem(Device._backends, "python", python.PythonBackend())
-    codegen._compile_kernel.cache_clear()
+    codegen.to_program.cache_clear()
     with (
         patch.object(codegen.rules, "lower_modular", wraps=codegen.rules.lower_modular) as lower,
         patch.object(python, "PythonProgram", wraps=python.PythonProgram) as build,
     ):
-        for _ in range(2):
-            compile_linear(linear)
-            lower.assert_called_once()
-            build.assert_called_once()
+        first = Poly.compile(body)
+        second = Poly.compile(body)
+        lower.assert_called_once()
+        build.assert_not_called()
+        Poly.run(first, bindings)
+        Poly.run(second, bindings)
+        build.assert_called_once()

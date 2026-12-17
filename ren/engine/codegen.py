@@ -9,6 +9,7 @@ from ren.ir import Node, Op, spec
 from ren.ir.call import get_output_slots, kernel_params
 from ren.ir.node import ProgramInfo
 from ren.ir.ranges import iteration_size, range_scopes
+from ren.prof import trace
 
 
 def lower_calls(linear: Node) -> Node:
@@ -22,7 +23,7 @@ def lower_calls(linear: Node) -> Node:
     expansions = {}
     for body in sorted(bodies, key=num_primes, reverse=True):
         kernel = _prepare_kernel(body)[-1]
-        lowering = Device[body.arg.device].call_lowering
+        lowering = Device.renderer_for(body.arg.device).call_lowering
         if lowering is not None and (expanded := lowering.match(kernel)) is not None:
             expansions[body] = expanded
         else:
@@ -37,13 +38,19 @@ def lower_calls(linear: Node) -> Node:
     return linear.replace(src=tuple(calls))
 
 
-def to_program(body: Node, renderer: Renderer) -> Node:
-    """Return the executable program for a compute call."""
-    return body if body.op is Op.PROGRAM else _compile_kernel(body, renderer)
-
-
 @cache
-def _compile_kernel(body: Node, renderer: Renderer) -> Node:
+def to_program(body: Node, renderer: Renderer) -> Node:
+    """Compile a generated or handwritten kernel without loading it on a device."""
+    program = body if body.op is Op.PROGRAM else render_kernel(body, renderer)
+    if program.src[-1].op is Op.SOURCE and renderer.compiler is not None:
+        sink, source = program.src
+        with trace(f"compile:{sink.arg.name}", device=sink.arg.device):
+            binary = renderer.compiler.compile(source.arg, sink.arg.name)
+        return program.replace(src=(*program.src, Node(Op.BINARY, arg=binary)))
+    return program
+
+
+def render_kernel(body: Node, renderer: Renderer) -> Node:
     sink = lower_kernel(body, renderer.supported_dtypes)
     nodes = linearize(sink)
     params = kernel_params(nodes)

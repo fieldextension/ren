@@ -55,11 +55,14 @@ def cuda_backend(monkeypatch):
     backend = object.__new__(CUDABackend)
     backend.context = Mock()
     backend._make_kernel_cache = {}
-    monkeypatch.setitem(Device._backends, "cuda:0", backend)
-    monkeypatch.setattr(backend, "_compile", Mock(side_effect=lambda source, name: object()))
+    renderer = CUDARenderer("sm_120")
+    renderer.compiler = Mock()
+    renderer.compiler.compile.side_effect = lambda source, name: (source.encode(), name.encode())
+    monkeypatch.setattr(Device, "renderer_for", Mock(return_value=renderer))
+    monkeypatch.setattr(backend, "function", Mock(side_effect=lambda binary, name: object()))
     monkeypatch.setattr(backend, "_launch_dims", Mock(return_value=((1,), (128,))))
     monkeypatch.setattr(cuda, "ctx_set_current", Mock())
-    return backend
+    return backend, renderer
 
 
 @pytest.mark.parametrize(
@@ -109,16 +112,18 @@ def test_cuda_kernel_rejects_unsupported_outputs_before_compilation(case, error,
     elif case == "hidden_store":
         stores = [slots[0].index(idx).store(stores[1])]
     ast = Node(Op.SINK, src=tuple(stores), arg=info)
-    backend = Mock(renderer=CUDARenderer(), call_lowering=None)
-    monkeypatch.setitem(Device._backends, "cuda:0", backend)
+    renderer = CUDARenderer("sm_120")
+    renderer.compiler = Mock()
+    monkeypatch.setattr(Device, "renderer_for", Mock(return_value=renderer))
 
     with pytest.raises(ValueError, match=re.escape(error)):
         compile_linear(Node(Op.LINEAR, src=(ast.call(*slots),)))
-    backend.make_kernel.assert_not_called()
+    renderer.compiler.compile.assert_not_called()
 
 
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
 def test_cuda_dot_body_owns_arguments_outputs_and_cache(dtype, cuda_backend, monkeypatch):
+    backend, renderer = cuda_backend
     ring = large_prime_ring(128, dtype)[:3]
     idx = Node.gidx(ring.storage_size)
     # The scheduled CALL binds all ten slots. The generated kernel uses six.
@@ -132,8 +137,8 @@ def test_cuda_dot_body_owns_arguments_outputs_and_cache(dtype, cuda_backend, mon
     ]
     slots = (0, 2, 4, 5, 7, 9)
 
-    render = Mock(wraps=cuda_backend.renderer.render)
-    monkeypatch.setattr(cuda_backend.renderer, "render", render)
+    render = Mock(wraps=renderer.render)
+    monkeypatch.setattr(renderer, "render", render)
 
     lowered = [compile_linear(Node(Op.LINEAR, src=(ast.call(*bindings),))).src for ast in (asts[0], asts[0], asts[1])]
     (first_call,), (repeated_call,), (changed_call,) = lowered
@@ -144,11 +149,12 @@ def test_cuda_dot_body_owns_arguments_outputs_and_cache(dtype, cuda_backend, mon
     assert first_call is repeated_call
     assert first_call.inputs == tuple(bindings)
     assert first_call.body.arg.outs == (4, 7)
-    first, repeated, changed = (cuda_backend.make_kernel(call.body) for call in (first_call, repeated_call, changed_call))
-    assert render.call_count == cuda_backend._compile.call_count == 2
+    backend.function.assert_not_called()
+    first, repeated, changed = (backend.make_kernel(call.body) for call in (first_call, repeated_call, changed_call))
+    assert render.call_count == renderer.compiler.compile.call_count == 2
     assert first is repeated
     assert changed.func is not first.func
-    rendered, changed_rendered = [call.args[0] for call in cuda_backend._compile.call_args_list]
+    rendered, changed_rendered = [call.args[0] for call in renderer.compiler.compile.call_args_list]
     assert f"if (idx >= {ring.storage_size}ULL) return;" in rendered
     assert rendered != changed_rendered
     params = rendered.split("void ren_kernel", 1)[1].split("(", 1)[1].split(")", 1)[0]
@@ -169,6 +175,7 @@ def test_cuda_dot_body_owns_arguments_outputs_and_cache(dtype, cuda_backend, mon
 
 
 def test_after_dependency_order_controls_source_and_cache(cuda_backend):
+    backend, renderer = cuda_backend
     ring = large_prime_ring(128, dtypes.uint32)[:1]
     idx = Node.gidx(ring.storage_size)
     slots = [Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "cuda:0")) for i in range(4)]
@@ -185,15 +192,15 @@ def test_after_dependency_order_controls_source_and_cache(cuda_backend):
 
     def make_kernel(ast):
         (lowered,) = compile_linear(Node(Op.LINEAR, src=(ast.call(*slots),))).src
-        return cuda_backend.make_kernel(lowered.body)
+        return backend.make_kernel(lowered.body)
 
     first = make_kernel(asts[0])
     repeated = make_kernel(asts[0])
     make_kernel(asts[1])
     make_kernel(inline)
-    assert cuda_backend._compile.call_count == 3
+    assert renderer.compiler.compile.call_count == 3
     assert first is repeated
-    forward, reverse, inline_source = [call.args[0] for call in cuda_backend._compile.call_args_list]
+    forward, reverse, inline_source = [call.args[0] for call in renderer.compiler.compile.call_args_list]
     assert len({forward, reverse, inline_source}) == 3
     for source, first, second in ((forward, 2, 3), (reverse, 3, 2)):
         assert source.index(f"__ldg(&buf{first}[") < source.index(f"__ldg(&buf{second}[")
