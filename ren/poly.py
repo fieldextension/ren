@@ -251,9 +251,8 @@ class Poly(OpMixin):
             raise ValueError(f"buffer of {buffer.nbytes} bytes does not match {ring}")
         if not buffer.is_allocated():
             raise ValueError("buffer must be allocated")
-        node = Node.from_buffer(buffer, ring.dtype)
         result = object.__new__(cls)
-        result.node = Node._uncached(Op.AS_RING, node.dtype, (node,), (ring, domain))
+        result.node = Node.from_buffer(buffer, ring.dtype).as_ring(ring, domain)
         return result
 
     @staticmethod

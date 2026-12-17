@@ -111,8 +111,8 @@ class Pat(ScalarMixin):
 
     def _match(self, node: Node, bindings: Bindings) -> Sequence[Bindings]:
         outer = node
-        while node.op in self._unwrap and node.src:
-            node = node.src[0]
+        if self._unwrap:
+            node = node.unwrap(*self._unwrap)
         if (
             (self.op is not None and node.op not in self.op)
             or (self.dtype is not None and node.dtype not in self.dtype)

@@ -547,6 +547,10 @@ def test_jit_distinct_output_polys_keep_shared_storage():
     assert out1[0].tolist() == out1[1].tolist() == [1, 2, 3, 4]
     assert out2[0].tolist() == out2[1].tolist() == [5, 6, 7, 8]
 
+    captured, _ = (out1[0] + out1[1]).export()
+    replayed, _ = (out2[0] + out2[1]).export()
+    assert captured is replayed
+
 
 def test_jit_preserves_repeated_argument_positions():
     ring = large_prime_ring(4)

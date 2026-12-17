@@ -249,7 +249,7 @@ class Node(ScalarMixin, metaclass=CacheMeta):
         size, remainder = divmod(buf.nbytes, dtype.itemsize)
         if remainder:
             raise ValueError(f"{buf.nbytes} bytes cannot hold a whole number of {dtype} elements")
-        return Node._uncached(Op.BUFFER, dtype, (), ParamArg(next(Node.unique_num), size, buf.device, buf))
+        return Node(Op.BUFFER, dtype, arg=ParamArg(-id(buf), size, buf.device, buf))
 
     def const_like(self, val: int) -> Node:
         if (ring := self.ring) is not None:
@@ -506,9 +506,7 @@ class Node(ScalarMixin, metaclass=CacheMeta):
 
     def needs_storage(self) -> bool:
         """Whether this value still needs a buffer. Export assigns one before the value is ready to read."""
-        node = self
-        while node.op in {Op.AS_RING, Op.BUFFER_VIEW}:
-            node = node.src[0]
+        node = self.unwrap(Op.AS_RING, Op.BUFFER_VIEW)
         return node._device is not None and node.op not in {Op.BUFFER, Op.EXTERN}
 
     @cached_property
@@ -575,11 +573,7 @@ class Node(ScalarMixin, metaclass=CacheMeta):
         return ret.after(ret.store(source))
 
     def replace(self, **kwargs) -> Node:
-        """Create a new node with selectively replaced properties.
-
-        Any property not specified in kwargs is preserved from self. Returns self
-        when nothing changes, so identity survives for uncached nodes too.
-        """
+        """Replace the specified fields, preserving identity if nothing changed."""
         op, dtype, src, arg = kwargs.get("op", self.op), kwargs.get("dtype", self.dtype), kwargs.get("src", self.src), kwargs.get("arg", self.arg)
         if op is self.op and dtype is self.dtype and src == self.src and (arg is self.arg or arg == self.arg):
             return self
@@ -652,9 +646,16 @@ class Node(ScalarMixin, metaclass=CacheMeta):
         """Replace nodes, leaving callable bodies opaque by default."""
         return self if not mapping else self.map(mapping.get, enter_calls=enter_calls)
 
+    def unwrap(self, *ops: Op) -> Node:
+        """Follow the first source through the given wrappers."""
+        node = self
+        while node.op in ops and node.src:
+            node = node.src[0]
+        return node
+
     @property
     def base(self) -> Node:
-        """Get the underlying storage/computation node, unwrapping view ops."""
+        """Strip metadata, preserving views."""
         if self.op in GroupOp.Metadata:
             return self.src[0].base
         return self

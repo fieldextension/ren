@@ -207,6 +207,7 @@ def test_buffer_dtype_belongs_to_the_node():
     buf = Buffer("python", 8).copyin(memoryview(array("I", [7, 11])).cast("B"))
     words = Node.from_buffer(buf, dtypes.uint32)
     wide = Node.from_buffer(buf, dtypes.uint64)
+    assert Node.from_buffer(buf, dtypes.uint32) is words
     assert words.buffer is wide.buffer is buf
     assert words.size == 2 and wide.size == 1
     assert list(words.as_typed_buffer()) == [7, 11]

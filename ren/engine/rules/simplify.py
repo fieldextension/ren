@@ -32,20 +32,14 @@ fold = const_loads + rules([
 ])
 
 
-def _should_flip(x: Node, y: Node) -> bool:
-    """Determine if operands should be flipped for canonical ordering.
-
-    Constants always go right, then use tuplize for deterministic ordering.
-
-    NOTE: This could be simplified by relying on Op enum ordering,
-    where CONST is placed late in the enum so it naturally sorts right via tuplize.
-    For now we're explicit to avoid implicit coupling to enum order.
-    """
-    x_const = x.const_val is not None
-    y_const = y.const_val is not None
-    if x_const != y_const:
-        return x_const  # Flip if x is const (move it right)
-    return x.tuplize > y.tuplize
+def _order_operands(n: Node) -> Node | None:
+    """Keep constants on the right. Only sort indices so buffer IDs cannot affect export order."""
+    x, y = n.src
+    if y.const_val is not None:
+        return None
+    if x.const_val is not None or (n.dtype is dtypes.index and y.tuplize < x.tuplize):
+        return n.replace(src=(y, x))
+    return None
 
 
 # Algebraic simplification rules.
@@ -66,8 +60,7 @@ def _should_flip(x: Node, y: Node) -> bool:
 algebraic = fold + rules([
     # fold arithmetic constants before rules that create or reassociate them
     (pat.n({Op.ADD, Op.SUB, Op.MUL, Op.IDIV, Op.NEG, Op.MOD_REDUCE}, pat().const()), _fold_const),
-    # canonical ordering: constants go right, then smaller tuplize goes left
-    (pat.n(GroupOp.Commutative, (pat.x, pat.y)), lambda n, x, y: n.replace(src=(y, x)) if _should_flip(x, y) else None),
+    (pat.n(GroupOp.Commutative), _order_operands),
     # canonicalize negation/sub
     (-pat.x + pat.y, lambda x, y: y - x),  # Also handles pat.x + -pat.y due to commutativity
     (0 - pat.y, lambda y: -y),

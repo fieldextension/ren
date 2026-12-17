@@ -55,10 +55,6 @@ class CacheMeta(type):
         cache.data[key] = weakref.KeyedRef(inst, cache._remove, key)
         return inst
 
-    def _uncached[T](cls: type[T], *args: Any) -> T:
-        """Construct without caching; args must be a guaranteed-unique canonical `__cache_key__`."""
-        return type.__call__(cls, *args)
-
 
 def find_contiguous_subset(src: tuple, dst: tuple) -> int | None:
     """Find start index where dst appears as a contiguous subslice in src.

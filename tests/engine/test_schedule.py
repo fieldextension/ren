@@ -57,6 +57,19 @@ def test_mul_inserts_rns_ntt_pipeline_python():
     assert Op.FROM_RNS not in ops
 
 
+def test_ciphertext_square_cross_term_shares_one_product():
+    ring = large_prime_ring(4)
+    x, y = (Poly([v, 0, 0, 0], ring).ntt().realize() for v in (2, 3))
+
+    def multiplications(value: Poly) -> int:
+        linear = compile_linear(schedule_for(value.node))
+        return sum(n.op is Op.MUL for n in linear.toposort(enter_calls=True))
+
+    cross = x * y + y * x
+    assert multiplications(cross) == multiplications(x * y)
+    assert cross.intt().tolist() == [12, 0, 0, 0]
+
+
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
 @pytest.mark.parametrize("domain", [Domain.COEFF, Domain.NTT])
 @pytest.mark.parametrize("factor", [2, -3])
