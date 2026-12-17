@@ -504,6 +504,13 @@ class Node(ScalarMixin, metaclass=CacheMeta):
         value = self.src[0] if self.op is Op.AS_RING else self
         return value.realized is not None
 
+    def needs_storage(self) -> bool:
+        """Whether this value still needs a buffer. Export assigns one before the value is ready to read."""
+        node = self
+        while node.op in {Op.AS_RING, Op.BUFFER_VIEW}:
+            node = node.src[0]
+        return node._device is not None and node.op not in {Op.BUFFER, Op.EXTERN}
+
     @cached_property
     def view_offset(self) -> int | None:
         """Element offset for view ops. None if not a view."""

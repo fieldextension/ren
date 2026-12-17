@@ -28,7 +28,7 @@ def capture(bindings: list[Node], op: Literal[Op.PARAM, Op.EXTERN] = Op.PARAM, *
         bindings.append(node)
         return Gate(node.as_extern(slot) if op is Op.EXTERN else Node.param(slot, node))
 
-    return rules([(pat(Op.BUFFER).unwrap(Op.BUFFER_VIEW, outer="node"), bind)]) + number_allocs()
+    return rules([(pat({Op.BUFFER, Op.EXTERN}).unwrap(Op.BUFFER_VIEW, outer="node"), bind)]) + number_allocs()
 
 
 allocate = rules([(_alloc, lambda alloc: Gate(Node.alloc(alloc.device, alloc.size, alloc.dtype)))])

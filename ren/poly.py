@@ -114,14 +114,6 @@ def _apply_map_to_polys(becomes_map: dict[Node, Node]) -> None:
             _pending_polys.discard(poly)
 
 
-def _bind_slot(slot: Node) -> Node:
-    if slot.op is Op.ALLOC:
-        return bind_alloc(slot)
-    if slot.realized is None:
-        raise RuntimeError("input Poly did not realize. Call Poly.run() before reading an exported output.")
-    return slot
-
-
 def _link_polys(polys: list[Poly]) -> Node:
     """Drop the bindings tuple before execution so inputs can be released after their last use."""
     body, bindings = Poly.export(*polys)
@@ -129,15 +121,16 @@ def _link_polys(polys: list[Poly]) -> Node:
 
 
 def realize(*values: object) -> None:
-    """Realize all Polys in supported nested values together, once per Poly identity.
+    """Realize the Polys in nested inputs together, once per object.
 
-    Device-free values stay virtual. Each placed result runs the dependencies it needs.
+    Polys without a device stay virtual. During JIT capture, Ren records the
+    calls and runs them after the function returns.
     """
     if _function_tracing:
         raise RuntimeError("ren.function: Poly realization is not allowed while tracing")
 
     polys = tree.collect(*values, leaf=Poly)
-    to_realize = [poly for poly in {id(poly): poly for poly in polys}.values() if poly.device is not None and not poly.is_realized]
+    to_realize = [poly for poly in {id(poly): poly for poly in polys}.values() if poly.node.needs_storage()]
     if to_realize:
         with disable_gc(), trace("poly.realize"):
             if capturing:
@@ -150,18 +143,18 @@ class Poly(OpMixin):
     __slots__ = ("node",)
 
     def export(self, *others: Poly) -> tuple[Node, tuple[Node, ...]]:
-        """Return a symbolic computation and the buffers bound to its EXTERN slots.
+        """Return `(body, bindings)`. Each binding supplies storage for one EXTERN slot in the body.
 
-        Each binding is a storage node. A lazy view uses its source's slot.
-        An already realized view can have its own slot alongside its source.
+        A lazy view shares its source's slot. A realized view can have its own slot.
 
-        The requested Polys now refer to their output storage. Call
-        `Poly.run(Poly.compile(body), bindings)` before reading those values.
+        Export assigns output buffers without running the computation. Call
+        `Poly.run(Poly.compile(body), bindings)` before using the results.
+        Calling `realize()` on the exported Polys won't run the computation.
         """
         root = Node.sink(self.node, *(p.node for p in others))
         with trace("export"):
             body, slots = export(root)
-        bindings = tuple(_bind_slot(slot) for slot in slots)
+        bindings = tuple(bind_alloc(slot) if slot.op is Op.ALLOC else slot for slot in slots)
         outputs = Node.sink(*(n.buffer_binding.as_ring(unwrap(n.ring), n.domain) for n in body.src))
         bound = outputs.map(lambda n: bind_extern(n, bindings))
         _apply_map_to_polys(dict(zip(root.src, bound.src, strict=True)))

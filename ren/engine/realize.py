@@ -67,11 +67,7 @@ capturing: list[_Capture] = []
 def compile_linear(linear: Node) -> Node:
     """Lower scheduled calls and plan temporary storage without binding externals."""
     assert linear.op is Op.LINEAR
-    return compile_lowered(lower_calls(linear))
-
-
-def compile_lowered(linear: Node) -> Node:
-    return compile_programs(plan_memory(linear))
+    return compile_programs(plan_memory(lower_calls(linear)))
 
 
 def _compile_call(call: Node) -> Node:
@@ -100,7 +96,7 @@ def bind_extern(node: Node, bindings: Sequence[Node]) -> Node | None:
     if node.op is not Op.EXTERN:
         return None
     i = node.arg.slot
-    if not 0 <= i < len(bindings) or bindings[i].storage_base.op is not Op.BUFFER or bindings[i].as_extern(i) is not node:
+    if not 0 <= i < len(bindings) or bindings[i].storage_base.op not in {Op.BUFFER, Op.EXTERN} or bindings[i].as_extern(i) is not node:
         raise ValueError(f"missing or incompatible buffer for external slot {i}")
     return bindings[i]
 

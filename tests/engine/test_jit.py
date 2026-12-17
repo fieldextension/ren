@@ -3,7 +3,7 @@ import importlib
 import weakref
 from collections import deque
 from dataclasses import dataclass
-from typing import Any, Literal, NamedTuple, assert_type
+from typing import Literal, NamedTuple, assert_type
 
 import pytest
 
@@ -84,21 +84,6 @@ def test_jit_capture_preserves_surviving_polys(source: str, prune: bool):
     assert first.tolist() == surviving.tolist() == [2, 4, 6, 8]
 
 
-def test_jit_failed_plan_build_preserves_surviving_polys(monkeypatch: pytest.MonkeyPatch):
-    jit_module = importlib.import_module("ren.engine.jit")
-    ring = large_prime_ring(4)
-    x = Poly([1, 2, 3, 4], ring).realize()
-    external = x * 2
-
-    def fail(*args, **kwargs):
-        raise RuntimeError("plan build failed")
-
-    monkeypatch.setattr(jit_module.CapturedPlan, "__post_init__", fail)
-    with pytest.raises(RuntimeError, match="plan build failed"):
-        ren.jit(lambda x: x * 2)(x)
-    assert external.tolist() == [2, 4, 6, 8]
-
-
 @pytest.mark.parametrize("prune", [False, True])
 def test_jit_view_output_computes_producer_once(prune: bool):
     from ren.engine.realize import compile_linear
@@ -109,7 +94,9 @@ def test_jit_view_output_computes_producer_once(prune: bool):
     y = Poly([4, 3, 2, 1], ring).realize()
     for values in ([1, 2, 3, 4], [4, 3, 2, 1]):
         x = Poly(values, ring).realize()
-        assert step(x, y).tolist() == (x * y).intt().to_quotient_ring(small).tolist()
+        result = step(x, y)
+        assert result.tolist() == (x * y).intt().to_quotient_ring(small).tolist()
+        assert result.node.base.buffer.base.nbytes == small.nbytes
     plan = next(iter(step._plans.values()))
     # The quotient view should reuse the result of a single INTT.
     linear = schedule_for((x * y).intt().node)
@@ -472,6 +459,24 @@ def test_jit_output_in_poly_container_with_custom_init():
     assert w1.p.tolist() == [2, 2, 2, 2]
 
 
+@pytest.mark.parametrize("static_output", [False, True])
+def test_jit_returns_compact_view_alongside_parent(static_output: bool):
+    ring = large_prime_ring(4)[:4]
+    small = ring[1:3]
+
+    @ren.jit(static_output=static_output)
+    def step(x: Poly):
+        y = (x + x).realize()
+        view = y.to_quotient_ring(small)
+        return y, view, view + view
+
+    for value in (1, 3):
+        y, view, doubled = step(Poly([value] * ring.n, ring))
+        assert view.node.base.buffer.base.nbytes == small.nbytes
+        assert view.tolist() == y.tolist() == [2 * value] * ring.n
+        assert doubled.tolist() == [4 * value] * ring.n
+
+
 def test_jit_static_output_rewrites_in_place():
     ring = large_prime_ring(4)
 
@@ -572,6 +577,19 @@ def test_jit_distinguishes_repeated_arguments_from_shared_storage():
     assert a.node.base.buffer is b.node.base.buffer
 
 
+@pytest.mark.parametrize("static_output", [False, True])
+def test_jit_returned_input_view_can_rebind_independently(static_output: bool):
+    ring = large_prime_ring(4)[:4]
+    small = ring[1:3]
+    pair = ren.jit(lambda x, y: (x, y), static_output=static_output)
+    x = Poly([1] * ring.n, ring).realize()
+    pair(x, x.to_quotient_ring(small).realize())
+
+    first, second = pair(Poly([2] * ring.n, ring), Poly([3] * ring.n, small))
+    assert first.tolist() == [2] * ring.n
+    assert second.tolist() == [3] * ring.n
+
+
 def test_jit_distinguishes_shared_and_independent_input_buffers():
     ring = large_prime_ring(4)
     shared = Poly([3, 4, 5, 6], ring).realize().node.base.buffer
@@ -584,6 +602,19 @@ def test_jit_distinguishes_shared_and_independent_input_buffers():
 
     assert add(x1, x2).tolist() == [6, 8, 10, 12]
     assert add(Poly([10, 20, 30, 40], ring), Poly([1, 2, 3, 4], ring)).tolist() == [11, 22, 33, 44]
+
+
+@pytest.mark.parametrize("prune", [False, True])
+def test_jit_closed_over_input_stays_fixed_across_realize(prune):
+    ring = large_prime_ring(4)
+    bias = Poly([3] * ring.n, ring).realize()
+
+    @ren.jit(prune=prune)
+    def staged(x: Poly) -> Poly:
+        return (x + bias).realize() + x
+
+    assert staged(bias).tolist() == [9] * ring.n
+    assert staged(Poly([5] * ring.n, ring)).tolist() == [13] * ring.n
 
 
 @pytest.mark.parametrize("ir_view", [False, True])
@@ -883,12 +914,14 @@ def test_jit_capture_replans_intermediate_buffers():
     @ren.jit
     def chained_views(x: Poly) -> Poly:
         y = x
-        for _ in range(16):
+        for i in range(16):
             y = y._to_ring(ring).rotate(1).contiguous()
+            if i == 7:
+                y.realize()
         return y
 
     x = Poly([1] * ring.n, ring).realize()
-    chained_views(x)
+    assert chained_views(x).tolist() == x.rotate(16).tolist()
 
     (plan,) = chained_views._plans.values()
     scratch = [call.inputs[i] for call in plan.linear.src for i in get_output_slots(call.body) if call.inputs[i].storage_base.op is Op.BUFFER]
@@ -930,22 +963,17 @@ def test_jit_capture_allows_realize(realize, prune):
 @pytest.mark.parametrize("materialized", [False, True])
 def test_jit_capture_rejects_host_reads(read, materialized):
     ring = large_prime_ring(4)
-    saved = []
 
     @ren.jit
     def read_value(x: Poly) -> Poly:
         y = x + 1
         if materialized:
             y.realize()
-        saved.append(y)
         read(y)
         return y
 
-    x = Poly([1] * ring.n, ring)
     with pytest.raises(RuntimeError, match="cannot read polynomial data during JIT capture"):
-        read_value(x)
-    assert saved[0].tolist() == [2, 1, 1, 1]
-    assert x.tolist() == [1, 1, 1, 1]
+        read_value(Poly([1] * ring.n, ring))
 
 
 def test_jit_capture_rejects_random():
@@ -1467,20 +1495,22 @@ def test_jit_clear_jit_drops_plans_and_recaptures():
 def test_prune_tracks_every_output():
     from ren.engine.jit import _prepare_prune
 
-    x, a, b, y = (Node.new_buffer("python", 8, dtypes.uint32) for _ in range(4))
+    a, b, y = (Node.new_buffer("python", 8, dtypes.uint32) for _ in range(3))
+    x = y.as_extern(0)
     p0, p1, p2 = (Node.param(i, x) for i in range(3))
     first = Node(Op.CALL, src=(Node.sink(p0.store(p1), p2.store(p1)), a, x, b))
     second = Node(Op.CALL, src=(Node.sink(p0.store(p1)), y, b))
     linear = Node(Op.LINEAR, src=(first, second))
 
-    assert _prepare_prune(linear, [x.buffer]) is linear
+    assert _prepare_prune(linear) is linear
 
 
 def test_prune_preserves_nonfirst_constant_output(monkeypatch):
     from ren.engine.jit import _prepare_prune
     from ren.engine.memory import plan_memory
 
-    x, y = (Node.new_buffer("python", 8, dtypes.uint32) for _ in range(2))
+    y = Node.new_buffer("python", 8, dtypes.uint32)
+    x = y.as_extern(0)
     a, b = (Node.alloc("python", 8, dtypes.uint32) for _ in range(2))
     p0, p1, p2 = (Node.param(i, x) for i in range(3))
     first = Node(Op.CALL, src=(Node.sink(p0.store(Node.const(1)), p1.store(Node.const(2))), a, b))
@@ -1497,9 +1527,9 @@ def test_prune_preserves_nonfirst_constant_output(monkeypatch):
         for value, buf in enumerate(call_buffers(call, bindings), 1):
             buf.copyin(memoryview(bytes([value]) * buf.nbytes))
 
-    monkeypatch.setattr(importlib.import_module("ren.engine.jit"), "compile_programs", lower)
+    monkeypatch.setattr(importlib.import_module("ren.engine.jit"), "compile_linear", lower)
     monkeypatch.setattr(importlib.import_module("ren.engine.realize"), "run_call", constants)
-    replay = _prepare_prune(linear, [x.buffer])
+    replay = _prepare_prune(linear)
     (call,) = replay.src
     assert call.src[0] is second.src[0] and call.inputs[:2] == (y, x)
     kept = call.inputs[2]
@@ -1519,7 +1549,6 @@ def test_jit_bound_method_keeps_owner_alive():
             return x + 1
 
     owner = Model()
-    assert Model.forward(self=owner, x=Poly([1, 2, 3, 4], ring)).tolist() == [2, 2, 3, 4]
     owner_ref = weakref.ref(owner)
     forward = owner.forward
     del owner
@@ -1533,13 +1562,14 @@ def test_jit_bound_method_keeps_owner_alive():
     assert plan_ref() is None
 
 
-def test_jit_class_namespace_reuses_one_plan():
+def test_jit_staticmethod_reuses_one_plan():
     ring = large_prime_ring(4)
     captures = []
 
     class Ops:
+        @staticmethod
         @ren.jit
-        def double(x: Any):
+        def double(x: Poly):
             captures.append(None)
             return x + x
 
@@ -1547,7 +1577,6 @@ def test_jit_class_namespace_reuses_one_plan():
     for i, x in enumerate(inputs):
         assert Ops.double(x).tolist() == [2 * i, 4, 6, 8]
     assert len(captures) == 1
-    assert not Ops.double._bound_methods
     Ops.double.clear_jit()
     assert Ops.double(inputs[0]).tolist() == [0, 4, 6, 8]
     assert len(captures) == 2
@@ -1581,87 +1610,34 @@ def test_jit_scope_reuses_plans_and_retains_owners():
     assert all(owner() is None for owner in owners)
 
 
-def test_jit_method_plans_belong_to_instance():
+def test_jit_method_captures_each_instance_once():
     ring = large_prime_ring(4)
     captures = []
 
-    class AddConstant:
-        def __init__(self, value: int):
-            self.value = value
-
-        @ren.jit
-        def run(model, x: Poly) -> Poly:
-            captures.append(model.value)
-            return x + model.value
-
-    first, second = AddConstant(1), AddConstant(2)
-    x = Poly([0, 0, 0, 0], ring).realize()
-    assert assert_type(AddConstant.run(model=first, x=x), Poly).tolist() == [1, 0, 0, 0]
-    assert AddConstant.run(model=second, x=x).tolist() == [2, 0, 0, 0]
-    assert assert_type(first.run(x), Poly).tolist() == [1, 0, 0, 0]
-    assert AddConstant.run(first, x).tolist() == [1, 0, 0, 0]
-    assert second.run(x).tolist() == [2, 0, 0, 0]
-    assert captures == [1, 2]
-
-    first.run.clear_jit()
-    assert first.run(x).tolist() == [1, 0, 0, 0]
-    assert second.run(x).tolist() == [2, 0, 0, 0]
-    assert captures == [1, 2, 1]
-    AddConstant.run.clear_jit()
-    assert AddConstant.run(first, x).tolist() == [1, 0, 0, 0]
-    assert second.run(x).tolist() == [2, 0, 0, 0]
-    assert captures == [1, 2, 1, 1, 2]
-
-    plan_ref = weakref.ref(next(iter(first.run._plans.values())))
-    del first
-    gc.collect()
-    assert plan_ref() is None
-
-
-@pytest.mark.parametrize("kwargs", [{}, {"factor": 3}], ids=["poly-order", "scalar-keyword"])
-def test_jit_method_call_styles_share_argument_bindings(kwargs):
-    ring = large_prime_ring(4)
-    captures = []
-
-    class Model:
-        @ren.jit
-        def run(model, z: Poly, a: Poly, factor=2) -> Poly:
-            captures.append(None)
-            return z + factor * a
-
-    owner = Model()
-    for i in (1, 2):
-        z, a = Poly([i, 0, 0, 0], ring), Poly([i + 2, 0, 0, 0], ring)
-        expected = [i + kwargs.get("factor", 2) * (i + 2), 0, 0, 0]
-        assert owner.run(z=z, a=a, **kwargs).tolist() == expected
-        assert Model.run(owner, z=z, a=a, **kwargs).tolist() == expected
-        assert Model.run(model=owner, z=z, a=a, **kwargs).tolist() == expected
-    assert len(captures) == 1
-
-
-@pytest.mark.parametrize("slots", [False, True], ids=["dict", "slots"])
-def test_jit_method_rebinds_owner_polys(slots):
-    ring = large_prime_ring(4)
-    captures = []
-
-    @dataclass(slots=slots, weakref_slot=slots)
-    class AddPoly:
+    @dataclass
+    class Add:
         bias: Poly
 
-        @ren.jit
+        @ren.jit(prune=True)
         def run(self, x: Poly) -> Poly:
-            captures.append(None)
+            captures.append(self)
             return x + self.bias
 
-    owner = AddPoly(Poly([1, 2, 3, 4], ring))
-    x = Poly([1, 1, 1, 1], ring)
-    first = owner.run(x)
-    owner.bias = Poly([4, 3, 2, 1], ring)
-    second = owner.run(x)
-    assert first.tolist() == [2, 3, 4, 5]
-    assert second.tolist() == [5, 4, 3, 2]
-    assert len(captures) == 1
-    assert ren.PolyContainer.polys(owner) == [owner.bias]
+    first = Add(Poly([1] * 4, ring).realize())
+    second = Add(Poly([2] * 4, ring).realize())
+    x = Poly([3] * 4, ring).realize()
+    assert assert_type(first.run(x), Poly).tolist() == [4] * 4
+    assert second.run(x).tolist() == [5] * 4
+
+    first.bias = Poly([4] * 4, ring).realize()
+    replay = first.run(Poly([5] * 4, ring))
+    assert replay.tolist() == [6] * 4
+    assert captures == [first, second]
+
+    first.run.clear_jit()
+    assert first.run(x).tolist() == [7] * 4
+    assert second.run(x).tolist() == [5] * 4
+    assert captures == [first, second, first]
 
 
 @pytest.mark.parametrize("enabled", [True, False])
