@@ -1,5 +1,5 @@
 from ren.engine.pattern import pat, rules
-from ren.ir import Op
+from ren.ir import AxisType, Op
 from ren.ir.node import Node
 from ren.ring import Domain
 from ren.dtype import dtypes
@@ -14,11 +14,11 @@ def _lower_rotate(n: Node, x: Node) -> Node:
     return x * factors.as_ring(ring, Domain.NTT)
 
 
-def _lower_automorphism_store(n: Node, target: Node, auto: Node, x: Node) -> Node | None:
+def _lower_automorphism_store(target: Node, auto: Node, x: Node) -> Node | None:
     """Lower AUTOMORPHISM STORE to scatter write.
 
     Replaces STORE(buf, AUTOMORPHISM(src, k)) with a scatter write to
-    INDEX(out_buf, computed_dst), reading the input at GIDX.
+    INDEX(target, computed_dst), reading the input at the original index.
 
     COEFF domain: scatter index is (i*k) mod n with conditional negation when
     floor(i*k / n) is odd (from reduction mod X^n + 1).
@@ -31,23 +31,20 @@ def _lower_automorphism_store(n: Node, target: Node, auto: Node, x: Node) -> Nod
     nn = ring.n
     domain = auto.domain
 
-    out_buf = target
-    idx = Node.gidx(ring.storage_size)
+    idx = Node.range(ring.storage_size, 0, AxisType.WEAK)
     x = x.index(idx).load()
     i = idx & (nn - 1)
     p_base = idx - i
 
-    if domain == Domain.COEFF:
+    if domain is Domain.COEFF:
         k = auto.arg
         index_raw = i * k
         new_idx = index_raw & (nn - 1)
         dst_idx = p_base + new_idx
 
         negate_flag = (index_raw // nn) & 1
-        result = negate_flag.eq(1).where(-x, x)
-        return n.replace(src=(out_buf.index(dst_idx), result.as_ring(ring, Domain.COEFF)))
-
-    if domain == Domain.NTT:
+        x = negate_flag.eq(1).where(-x, x)
+    elif domain is Domain.NTT:
         k_inv = pow(auto.arg, -1, 2 * nn)
         n_power = nn.bit_length() - 1
 
@@ -57,9 +54,10 @@ def _lower_automorphism_store(n: Node, target: Node, auto: Node, x: Node) -> Nod
         half_pow = new_pow // 2
         dst_local = Node(Op.BITREVERSE, dtypes.index, src=(half_pow,), arg=n_power)
         dst_idx = p_base + dst_local
-        return n.replace(src=(out_buf.index(dst_idx), x.as_ring(ring, Domain.NTT)))
+    else:
+        return None
 
-    return None
+    return target.index(dst_idx).store(x.as_ring(ring, domain)).end(idx)
 
 
 def _lower_quotient_store(target: Node, conversion: Node, x: Node) -> Node | None:
@@ -67,15 +65,15 @@ def _lower_quotient_store(target: Node, conversion: Node, x: Node) -> Node | Non
     if src is None or conversion.view_offset is not None or not dst.is_quotient_of(src):
         return None
     indices = Node(Op.CONST_ARRAY, dtypes.uint32, arg=tuple(src.moduli.index(p) for p in dst.moduli))
-    idx = Node.gidx(dst.storage_size)
+    idx = Node.range(dst.storage_size, 0, AxisType.WEAK)
     limb = indices.index(idx // dst.n).load().cast(dtypes.index)
     value = x.index(limb * dst.n + idx % dst.n).load()
-    return target.index(idx).store(value.as_ring(dst, x.domain))
+    return target.index(idx).store(value.as_ring(dst, x.domain)).end(idx)
 
 
 lower_ops = rules([
     (pat.n(Op.ROTATE, pat.x), _lower_rotate),
-    (pat.n(Op.STORE, (pat.target, pat.auto(Op.AUTOMORPHISM, pat.x))), _lower_automorphism_store),
+    (pat.target.store(pat.auto(Op.AUTOMORPHISM, pat.x)), _lower_automorphism_store),
     (pat.target.store(pat.conversion(Op.TO_RING, pat.x)), _lower_quotient_store),
 ])
 

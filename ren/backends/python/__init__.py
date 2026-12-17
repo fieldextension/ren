@@ -60,9 +60,12 @@ class PythonProgram:
         (kernel,) = body.src
         self.backend, self.ring = backend, kernel.arg.ring
         self.program = []
-        needed = set(kernel.src)
+        needed = {kernel}
         for node in reversed(linearize(kernel)):
             if node not in needed or node.op is Op.PARAM:
+                continue
+            if node.op is Op.SINK:
+                needed.update(node.src)
                 continue
             if (prepared := _handlers.match(node)) is None:
                 raise NotImplementedError(f"python backend: unsupported op {node.op}")
@@ -148,6 +151,7 @@ class PythonProgram:
 class PythonRenderer:
     call_lowering = None
     compiler = None
+    supports_gidx = True
     supported_dtypes = frozenset({dtypes.bool, dtypes.index, dtypes.uint32, dtypes.uint64})
 
     def render(self, nodes: tuple[Node, ...]) -> None:

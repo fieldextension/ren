@@ -18,7 +18,7 @@ from ren.buffer import Buffer
 from ren.context import Context
 from ren.dtype import dtypes
 from ren.engine.realize import compile_replay
-from ren.ir import Op
+from ren.ir import AxisType, Op
 from ren.ir.node import KernelInfo, Node, ParamArg, ProgramInfo
 from ren.poly import Poly
 from ren.ring import Domain
@@ -29,15 +29,15 @@ from tests.utils import _ring, cuda_function, render_cuda
 def test_generated_kernel_name_is_stable():
     """A domain-only difference must not churn the symbol name or rendered source."""
     ring = _ring(8, [60, 60])  # uint64
-    gidx = Node.gidx(ring.storage_size)
+    idx = Node.range(ring.storage_size, 0, AxisType.WEAK)
     in_slot = Node(Op.PARAM, ring.dtype, arg=ParamArg(0, ring.storage_size, "cuda:0"))
     out_slot = Node(Op.PARAM, ring.dtype, arg=ParamArg(1, ring.storage_size, "cuda:0"))
-    load = in_slot.index(gidx).load()
+    load = in_slot.index(idx).load()
     root = Node(Op.MOD_REDUCE, ring.dtype, src=(load,))
-    store = out_slot.index(gidx).store(root)
+    store = out_slot.index(idx).store(root)
 
     def render(domain: Domain):
-        body = Node(Op.SINK, src=(store,), arg=KernelInfo("cuda:0", ring, domain))
+        body = Node(Op.SINK, src=(store.end(idx),), arg=KernelInfo("cuda:0", ring, domain))
         return render_cuda(body)
 
     a, b = render(Domain.COEFF), render(Domain.NTT)

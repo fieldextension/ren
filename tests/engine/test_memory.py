@@ -11,7 +11,7 @@ from ren.ir.node import KernelInfo, Node, ParamArg
 from ren.ring import Domain
 from ren.engine.schedule import schedule
 from ren.engine.realize import call_buffers, link_linear, run_linear
-from ren.ir import Op
+from ren.ir import AxisType, Op
 from ren.poly import Poly, realize
 from tests.utils import large_prime_ring
 
@@ -42,10 +42,10 @@ def test_memory_planner_reuses_ranges_and_sizes_arena_at_peak():
 
 def test_memory_planning_preserves_after_ast():
     ring = large_prime_ring(128, dtypes.uint32)[:1]
-    idx = Node.gidx(ring.storage_size)
+    idx = Node.range(ring.storage_size, 0, AxisType.WEAK)
     slots = [Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "python")) for i in range(2)]
     value = slots[1].index(idx).load()
-    ast = Node(Op.SINK, src=(slots[0].index(idx).store(value.after(value)),), arg=KernelInfo("python", ring, Domain.NTT))
+    ast = Node(Op.SINK, src=(slots[0].index(idx).store(value.after(value)).end(idx),), arg=KernelInfo("python", ring, Domain.NTT))
     allocs = [Node.alloc("python", ring.storage_size, ring.dtype) for _ in slots]
     linear = Node(Op.LINEAR, src=(Node(Op.CALL, src=(ast, *allocs)),))
     (planned,) = plan(linear).src
@@ -165,9 +165,9 @@ def test_upload_waits_for_reader_only_when_reusing_storage():
     source = Node.new_buffer("python", 1024, dtypes.uint32)
     first, second, third, output = (Node.alloc("cuda:0", source.size, source.dtype) for _ in range(4))
     upload = Node.param(1, source).copy_to_device("cuda:0")
-    idx = Node.gidx(first.size)
+    idx = Node.range(first.size, 0, AxisType.WEAK)
     store = Node.param(0, output).index(idx).store(Node.param(1, first).index(idx).load())
-    kernel = Node.sink(store).replace(arg=KernelInfo("cuda:0"))
+    kernel = Node.sink(store.end(idx)).replace(arg=KernelInfo("cuda:0"))
     calls = (
         upload.call(first, source),
         kernel.call(output, first),

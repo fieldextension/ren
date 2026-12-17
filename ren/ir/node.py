@@ -18,7 +18,7 @@ from ren.utils import CacheMeta, find_contiguous_subset
 from ren.ring import RingSpec, Domain, Residue
 from ren.mixin import ScalarMixin
 
-from .op import Op, GroupOp
+from .op import AxisType, Op, GroupOp
 
 
 python_alu: dict[Op, Callable] = {
@@ -219,20 +219,25 @@ class Node(ScalarMixin, metaclass=CacheMeta):
 
     @staticmethod
     def register(slot: int, size: int, dtype: DType, device: str) -> Node:
-        """Storage private to each work item of a kernel, addressed like a buffer."""
+        """Kernel-local storage addressed like a buffer. A per-iteration reset must depend on its range."""
         return Node(Op.BUFFER, dtype, arg=ParamArg(slot, size, device, addrspace=AddrSpace.REG))
 
     @staticmethod
-    def gidx(size: int) -> Node:
-        """Index of a parallel work item in [0, size)."""
-        return Node(Op.GIDX, dtypes.index, src=(Node.const(size, dtypes.index),))
-
-    @staticmethod
-    def range(bound: Node | int, axis: int) -> Node:
-        """Loop variable counting from 0 below bound. `axis` identifies the loop within its kernel."""
+    def range(bound: Node | int, axis: int, axis_type: AxisType = AxisType.LOOP) -> Node:
+        """Count from 0 below bound. The axis ID distinguishes loops with the same bound."""
         if not isinstance(bound, Node):
             bound = Node.const(bound, dtypes.index)
-        return Node(Op.RANGE, dtypes.index, src=(bound,), arg=axis)
+        return Node(Op.RANGE, dtypes.index, src=(bound,), arg=(axis_type, axis))
+
+    @property
+    def axis_type(self) -> AxisType:
+        assert self.op is Op.RANGE
+        return self.arg[0]
+
+    @property
+    def axis_id(self) -> int:
+        assert self.op is Op.RANGE
+        return self.arg[1]
 
     def end(self, loop: Node) -> Node:
         """Close a loop: this effect runs once per iteration, and consumers of the result run after the loop."""
@@ -803,7 +808,9 @@ class Node(ScalarMixin, metaclass=CacheMeta):
             return f"{len(self.arg)} bytes"
         if self.op in GroupOp.Defines:
             return f"{self.arg.slot}: {self.arg.device}[{self.arg.size}]"
-        if self.op in {Op.DEVICE, Op.RANGE}:
+        if self.op is Op.RANGE:
+            return f"{self.axis_type.name} {self.axis_id}"
+        if self.op is Op.DEVICE:
             return str(self.arg)
         if self.op is Op.BUFFER_VIEW:
             size, offset = self.arg

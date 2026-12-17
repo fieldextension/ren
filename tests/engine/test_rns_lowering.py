@@ -81,7 +81,7 @@ def test_rns_lowering_loops_instead_of_growing_with_the_ring(dtype, op, loops):
     for ring in (full[:2], full):
         poly = Poly([ring.q, -ring.q] * (ring.n // 2), ring, device="python")
         kernel = _output_kernel(poly if op is Op.TO_RNS else Poly(poly.node.from_rns()))
-        scalar = lower_kernel(kernel, CUDARenderer.supported_dtypes)
+        scalar = lower_kernel(kernel, CUDARenderer("sm_120"))
         # Equal constants share a node, so their number can differ between rings.
         constants = {n for n in scalar.toposort() if n.op is Op.CONST or (n.op is Op.CAST and n.src[0].op is Op.CONST)}
         operations.append(Counter(n.op for n in scalar.toposort() if n not in constants))

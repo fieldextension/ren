@@ -10,7 +10,7 @@ from ren.ir import Op
 from ren.ir.node import Node
 from ren.ring import Domain
 
-from .indexing import gidx_offset
+from .indexing import index_offset
 from .kernelize import add_buffer
 
 
@@ -46,7 +46,7 @@ def dot_steps(value: Node) -> list[Node] | None:
     return steps
 
 
-def _dot_inputs(body: Node, value: Node):
+def _dot_inputs(body: Node, idx: Node, value: Node):
     """Return the common limb offset and input slots of a sum of products."""
     info = body.arg
     if info is None or not info.device.startswith("cuda") or info.domain is not Domain.NTT:
@@ -56,13 +56,13 @@ def _dot_inputs(body: Node, value: Node):
     if sum(_product.match(n) is True for n in steps) < 2:
         return None
     addresses = {load.src[0].src for step in steps for load in step.src if load.op is Op.LOAD}
-    offsets = {gidx_offset(idx, info.ring.n) for _, idx in addresses}
+    offsets = {index_offset(address, idx, info.ring.n) for _, address in addresses}
     if len(offsets) != 1 or None in offsets:
         return None
     return info, offsets.pop(), frozenset(param.arg.slot for param, _ in addresses)
 
 
-_dot_body = rules([(pat.body.sink(pat().index(pat(Op.GIDX)).store(pat.value)), _dot_inputs)])
+_dot_body = rules([(pat.body.sink(pat().index(pat.idx).store(pat.value).end(pat.idx(Op.RANGE))), _dot_inputs)])
 
 
 def _dot_tiles(root: Node, tile_size: int) -> Iterator[list[Node]]:
@@ -108,9 +108,11 @@ def _merge(tile: list[Node]) -> Node:
     stores = []
     for call in tile:
         slots = [add_buffer(bindings, dep) for dep in call.inputs]
-        (store,) = call.body.src
+        store, _ = call.body.src[0].src
         stores.append(store.map(lambda n: slots[n.arg.slot] if n.op is Op.PARAM else None))
-    return tile[0].body.replace(src=tuple(stores)).call(*(dep for _, dep in bindings.values()))
+    body = tile[0].body
+    _, idx = body.src[0].src
+    return body.replace(src=(Node.sink(*stores).end(idx),)).call(*(dep for _, dep in bindings.values()))
 
 
 def fuse_dots(root: Node, tile_size: int) -> Node:

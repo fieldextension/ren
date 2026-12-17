@@ -12,7 +12,7 @@ from ren.device import Device
 from ren.dtype import dtypes
 from ren.engine.codegen import render_kernel
 from ren.engine.realize import compile_linear
-from ren.ir import Node, Op
+from ren.ir import AxisType, Node, Op
 from ren.ir.node import KernelInfo, ParamArg, ToRingArg, ToRnsArg
 from ren.ir.call import kernel_params
 from ren.polydist import DiscreteGaussian, SparseTernary, Ternary, UniformBounded, UniformModQ
@@ -55,10 +55,10 @@ def _random(dist) -> Node:
 
 def _generated() -> Node:
     ring = RING[:2]
-    idx = Node.gidx(ring.storage_size)
+    idx = Node.range(ring.storage_size, 0, AxisType.WEAK)
     out, a, b = (_param(i, ring.dtype, ring.storage_size) for i in range(3))
     value = (a.index(idx).load() + b.index(idx).load()).mod_reduce(None)
-    return Node(Op.SINK, src=(out.index(idx).store(value),), arg=KernelInfo("cuda:0", ring, Domain.NTT))
+    return Node(Op.SINK, src=(out.index(idx).store(value).end(idx),), arg=KernelInfo("cuda:0", ring, Domain.NTT))
 
 
 def test_generated_program():

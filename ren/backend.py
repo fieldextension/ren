@@ -17,6 +17,7 @@ class Compiler(Protocol):
 
 class Renderer(Hashable, Protocol):
     supported_dtypes: frozenset[DType]
+    supports_gidx: bool
 
     @property
     def call_lowering(self) -> RuleSet | None: ...

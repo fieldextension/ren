@@ -4,11 +4,12 @@ import numpy as np
 import pytest
 
 from ren.backends.c.compiler import CCompiler
+from ren.backends.python import PythonRenderer
 from ren.buffer import Buffer
 from ren.device import Device
 from ren.dtype import dtypes
-from ren.engine.codegen import linearize, to_program
-from ren.ir import Node, Op
+from ren.engine.codegen import linearize, lower_kernel, to_program
+from ren.ir import AxisType, Node, Op
 from ren.ir.call import get_output_slots
 from ren.ir.node import KernelInfo, ParamArg
 from ren.ir.spec import validate_kernel
@@ -55,31 +56,32 @@ def _triangular_sums(device, extent=128):
     """Compute src * (1 + ... + (i + 1)) for each plane, then scale the result by 1 and 2."""
     planes = 4
     out, src = _param(0, 2 * planes * extent, dtypes.uint32, device), _param(1, extent, dtypes.uint32, device)
-    idx, first = Node.gidx(extent), Node.const(0, dtypes.index)
+    idx, first = Node.range(extent, 0, AxisType.WEAK), Node.const(0, dtypes.index)
     total = Node.register(0, 1, dtypes.uint32, device)
-    scale, i = Node.range(2, 0), Node.range(planes, 1)
+    scale, i = Node.range(2, 1), Node.range(planes, 2)
     reset = total.after(i).index(first).store(Node.const(0, dtypes.uint32))
-    j = Node.range(i + 1, 2)
+    j = Node.range(i + 1, 3)
     running = total.after(reset, j).index(first)
     value = src.index(idx).load()
     summed = running.store(running.load() + value * (j + 1).cast(dtypes.uint32))
     result = total.after(summed.end(j)).index(first).load()
     written = out.index(idx + (scale * planes + i) * extent).store(result * (scale + 1).cast(dtypes.uint32))
-    return _sink(device, written.end(i).end(scale)), {"i": i, "j": j, "reset": reset, "value": value, "summed": summed, "written": written}
+    kernel = _sink(device, written.end(i).end(scale).end(idx))
+    return kernel, {"idx": idx, "i": i, "j": j, "reset": reset, "value": value, "summed": summed, "written": written}
 
 
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
 def test_loop_accumulates_weighted_planes_in_a_register(device, dtype):
     extent, weights = 256, (3, 5, 1 << 31)
     out, src = _param(0, extent, dtype, device), _param(1, len(weights) * extent, dtype, device)
-    idx, first = Node.gidx(extent), Node.const(0, dtypes.index)
+    idx, first = Node.range(extent, 0, AxisType.WEAK), Node.const(0, dtypes.index)
     acc = Node.register(0, 1, dtype, device)
-    cleared = acc.index(first).store(Node.const(0, dtype))
-    r = Node.range(len(weights), 0)
+    cleared = acc.after(idx).index(first).store(Node.const(0, dtype))
+    r = Node.range(len(weights), 1)
     total = acc.after(cleared, r).index(first)
     weight = Node(Op.CONST_ARRAY, dtype, arg=weights).index(r).load()
     summed = total.store(total.load() + src.index(idx + r * extent).load() * weight).end(r)
-    kernel = _sink(device, out.index(idx).store(acc.after(summed).index(first).load()))
+    kernel = _sink(device, out.index(idx).store(acc.after(summed).index(first).load()).end(idx))
 
     source = np.arange(len(weights) * extent, dtype=np.uint64) * 0x9E3779B1 + 7
     result = _run(kernel, device, [extent, len(weights) * extent], dtype, source)
@@ -100,16 +102,16 @@ def test_loop_store_behind_a_top_level_store_is_an_output(device):
     extent, planes = 128, 3
     sizes = (extent, extent, planes * extent)
     out, src, copies = (_param(slot, size, dtypes.uint32, device) for slot, size in enumerate(sizes))
-    idx, first = Node.gidx(extent), Node.const(0, dtypes.index)
+    idx, first = Node.range(extent, 0, AxisType.WEAK), Node.const(0, dtypes.index)
     acc = Node.register(0, 1, dtypes.uint32, device)
-    cleared = acc.index(first).store(Node.const(0, dtypes.uint32))
-    r = Node.range(planes, 0)
+    cleared = acc.after(idx).index(first).store(Node.const(0, dtypes.uint32))
+    r = Node.range(planes, 1)
     value = src.index(idx).load()
     copied = copies.index(idx + r * extent).store(value)
-    total = acc.after(cleared, copied).index(first)
-    summed = total.store(total.load() + value).end(r)
-    # The SINK lists one STORE; the loop that writes `copies` is reached through the register it reads.
-    kernel = _sink(device, out.index(idx).store(acc.after(summed).index(first).load()))
+    total = acc.after(cleared, r).index(first)
+    summed = Node.sink(copied, total.store(total.load() + value)).end(r)
+    # The outer loop has one direct STORE; the loop that writes `copies` is reached through the register it reads.
+    kernel = _sink(device, out.index(idx).store(acc.after(summed).index(first).load()).end(idx))
     assert set(get_output_slots(kernel)) == {0, 2}
 
     buffers = [Buffer(device, size * dtypes.uint32.itemsize) for size in sizes]
@@ -125,9 +127,9 @@ def test_top_level_register_store_is_private():
     extent, dtype = 4, dtypes.uint32
     out = _param(0, extent, dtype, "python")
     reg = Node.register(1, 1, dtype, "python")
-    idx = Node.gidx(extent)
+    idx = Node.range(extent, 0, AxisType.WEAK)
     value = idx.cast(dtype)
-    kernel = _sink("python", out.index(idx).store(value), reg.index(Node.const(0, dtypes.index)).store(value))
+    kernel = _sink("python", Node.sink(out.index(idx).store(value), reg.index(Node.const(0, dtypes.index)).store(value)).end(idx))
     validate_kernel(tuple(kernel.toposort()))
     assert get_output_slots(kernel) == (0,)
 
@@ -136,7 +138,7 @@ def test_top_level_register_store_is_private():
 def test_register_read_precedes_a_folded_store(device, via_index):
     extent, dtype = 4, dtypes.uint64
     out, src = (_param(i, extent, dtype, device) for i in range(2))
-    idx, first = Node.gidx(extent), Node.const(0, dtypes.index)
+    idx, first = Node.range(extent, 0, AxisType.WEAK), Node.const(0, dtypes.index)
     reg = Node.register(0, 1, dtype, device)
     init = reg.index(first).store(src.index(idx).load())
     slot = reg.after(init).index(first)
@@ -144,7 +146,7 @@ def test_register_read_precedes_a_folded_store(device, via_index):
     read = src.index((old - 1).cast(dtypes.index)).load() if via_index else old
     cleared = slot.store((read.cast(dtypes.uint128) * 0).cast(dtype))
     value = reg.after(cleared).index(first).load() + old
-    kernel = _sink(device, out.index(idx).store(value))
+    kernel = _sink(device, out.index(idx).store(value).end(idx))
     source = np.arange(1, extent + 1, dtype=np.uint64)
     np.testing.assert_array_equal(_run(kernel, device, [extent, extent], dtype, source), source)
 
@@ -153,14 +155,14 @@ def test_linearize_nests_loop_bodies_and_hoists_outer_values():
     kernel, nodes = _triangular_sums("python")
     order = linearize(kernel)
     at = {node: position for position, node in enumerate(order)}
-    assert [node.op for node in order if node.op in {Op.RANGE, Op.END}] == [Op.RANGE] * 3 + [Op.END] * 3
+    assert [node.op for node in order if node.op in {Op.RANGE, Op.END}] == [Op.RANGE] * 4 + [Op.END] * 4
     # Read the input once and reset the sum before each plane.
-    assert at[nodes["value"]] < at[nodes["i"]] < at[nodes["reset"]] < at[nodes["j"]] < at[nodes["summed"]] < at[nodes["written"]]
+    assert at[nodes["idx"]] < at[nodes["value"]] < at[nodes["i"]] < at[nodes["reset"]] < at[nodes["j"]] < at[nodes["summed"]] < at[nodes["written"]]
     assert order[-1] is kernel
 
-    idx = Node.gidx(128)
+    idx = Node.range(128, 0, AxisType.WEAK)
     out, src = _param(0, 128, dtypes.uint32, "python"), _param(1, 128, dtypes.uint32, "python")
-    flat = _sink("python", out.index(idx).store(src.index(idx).load() + 1))
+    flat = lower_kernel(_sink("python", out.index(idx).store(src.index(idx).load() + 1).end(idx)), PythonRenderer())
     assert linearize(flat) == tuple(flat.toposort())
 
 
@@ -174,15 +176,16 @@ def test_cuda_reads_a_loop_invariant_value_before_the_loop():
 def _invalid_kernels():
     extent = 128
     out, src = _param(0, 3 * extent, dtypes.uint32, "python"), _param(1, extent, dtypes.uint32, "python")
-    idx, first = Node.gidx(extent), Node.const(0, dtypes.index)
+    idx, first = Node.range(extent, 0, AxisType.WEAK), Node.const(0, dtypes.index)
     value, zero = src.index(idx).load(), Node.const(0, dtypes.uint32)
     reg = Node.register(0, 2, dtypes.uint32, "python")
-    r = Node.range(3, 0)
+    r = Node.range(3, 1)
 
     def sink(*effects):
-        return _sink("python", *effects)
+        body = effects[0] if len(effects) == 1 else Node.sink(*effects)
+        return _sink("python", body.end(idx))
 
-    yield "mixed_extents", sink(out.index(Node.gidx(3 * extent)).store(value)), "same GIDX size"
+    yield "mixed_extents", sink(out.index(Node.range(3 * extent, 0, AxisType.WEAK)).store(value)), "one outer work range"
 
     wide = Node.register(0, 1, dtypes.uint128, "python")
     yield (
@@ -207,24 +210,24 @@ def _invalid_kernels():
     yield "repeated_plane", sink(out.index(idx).store(value + r.cast(dtypes.uint32)).end(r)), "disjoint in-bounds stores"
     yield "plane_past_the_buffer", sink(out.index(idx + (r + 1) * extent).store(value).end(r)), "disjoint in-bounds stores"
 
-    same_id = Node.range(2, 0)
+    same_id = Node.range(2, 1)
     twice = out.index(idx + r * extent).store(value).end(r), reg.after(same_id).index(same_id).store(value).end(same_id)
     yield "repeated_loop_id", sink(*twice), "one RANGE per loop id"
 
-    per_item = Node.range(value.cast(dtypes.index), 1)
+    per_item = Node.range(value.cast(dtypes.index), 2)
     yield "bound_per_work_item", sink(out.index(idx + per_item * extent).store(value).end(per_item)), "differs between work items"
 
-    negative = Node.range(-1, 0)
+    negative = Node.range(-1, 1)
     yield "negative_bound", sink(out.index(idx + negative * extent).store(value).end(negative)), "loop bound or index"
 
-    inner = Node.range(1 - r, 1)
+    inner = Node.range(1 - r, 2)
     yield "negative_inner_bound", sink(reg.after(inner).index(first).store(value).end(inner).end(r)), "loop bound or index"
 
-    oversized = Node.range(1 << 63, 0)
+    oversized = Node.range(1 << 63, 1)
     yield "oversized_bound", sink(reg.after(oversized).index(first).store(value).end(oversized)), "loop bound or index"
 
     # At i == 0, unsigned index arithmetic would select the second plane twice.
-    i = Node.range(2, 0)
+    i = Node.range(2, 1)
     offset = (i - 1 < 0).where(first, extent)
     yield "negative_intermediate", sink(out.index(idx + offset).store(value).end(i)), "disjoint in-bounds stores"
 

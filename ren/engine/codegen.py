@@ -2,13 +2,13 @@ from functools import cache
 
 from ren.backend import Renderer
 from ren.device import Device
-from ren.dtype import DType, dtypes
+from ren.dtype import dtypes
 from ren.engine import rules
 from ren.engine.pattern import rewrite
 from ren.ir import Node, Op, spec
 from ren.ir.call import get_output_slots, kernel_params
 from ren.ir.node import ProgramInfo
-from ren.ir.ranges import iteration_size, range_scopes
+from ren.ir.ranges import iteration_size, range_scopes, split_work_range
 from ren.prof import trace
 
 
@@ -51,10 +51,10 @@ def to_program(body: Node, renderer: Renderer) -> Node:
 
 
 def render_kernel(body: Node, renderer: Renderer) -> Node:
-    sink = lower_kernel(body, renderer.supported_dtypes)
+    sink = lower_kernel(body, renderer)
     nodes = linearize(sink)
     params = kernel_params(nodes)
-    info = ProgramInfo(params, get_output_slots(sink), threads=iteration_size(nodes))
+    info = ProgramInfo(params, get_output_slots(body), threads=iteration_size(nodes))
     ordered = (*params, *(n for n in nodes if n.op is not Op.PARAM))
     source = renderer.render(ordered)
     return Node(Op.PROGRAM, src=(sink,) if source is None else (sink, Node(Op.SOURCE, arg=source)), arg=info)
@@ -70,8 +70,9 @@ def _prepare_kernel(kernel: Node) -> tuple[Node, ...]:
     return nodes
 
 
-def lower_kernel(kernel: Node, supported: frozenset[DType]) -> Node:
-    """Lower arithmetic in a surviving call to types its backend supports."""
+def lower_kernel(kernel: Node, renderer: Renderer) -> Node:
+    """Lower arithmetic and map independent iterations to the target's work items."""
+    supported = renderer.supported_dtypes
     nodes = _prepare_kernel(kernel)
     normalized = kernel = nodes[-1]
     if any(n.op is Op.MOD_REDUCE for n in nodes):
@@ -86,7 +87,13 @@ def lower_kernel(kernel: Node, supported: frozenset[DType]) -> Node:
         spec.validate(nodes, spec.scalar)
     if not {n.dtype for n in nodes} <= supported | {dtypes.weakint, dtypes.void}:
         raise ValueError("Unsupported kernel dtype")
-    return kernel
+
+    if not renderer.supports_gidx:
+        return kernel
+    idx, effects = split_work_range(kernel)
+    if idx is None:
+        return kernel
+    return kernel.replace(src=effects).substitute({idx: idx.replace(op=Op.GIDX, arg=None)})
 
 
 def linearize(sink: Node) -> tuple[Node, ...]:

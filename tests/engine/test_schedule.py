@@ -9,7 +9,7 @@ from ren.dtype import dtypes
 from ren.engine.codegen import lower_kernel
 from ren.engine.realize import call_buffers, compile_linear, link_linear, run_call, run_linear
 from ren.poly import Poly
-from ren.ir import Op, spec
+from ren.ir import AxisType, Op, spec
 from ren.ir.node import KernelInfo, Node, ParamArg, RandomArg, ToRingArg, ToRnsArg
 from ren.polydist import Ternary
 from ren.ring import Domain, RingSpec
@@ -29,11 +29,12 @@ from tests.utils import call_op, large_prime_ring, schedule_for
     ],
 )
 def test_lower_wide_rejects_unsupported_ops(build, message):
-    a = Node(Op.PARAM, dtypes.uint64, arg=ParamArg(1, 4, "python")).index(Node.gidx(4)).load().cast(dtypes.uint128)
-    out = Node(Op.PARAM, dtypes.uint64, arg=ParamArg(0, 4, "python")).index(Node.gidx(4))
+    idx = Node.range(4, 0, AxisType.WEAK)
+    a = Node(Op.PARAM, dtypes.uint64, arg=ParamArg(1, 4, "python")).index(idx).load().cast(dtypes.uint128)
+    out = Node(Op.PARAM, dtypes.uint64, arg=ParamArg(0, 4, "python")).index(idx)
     info = KernelInfo("python")
     with pytest.raises(NotImplementedError, match=message):
-        lower_kernel(Node.sink(out.store(build(a).cast(dtypes.uint64))).replace(arg=info), PythonRenderer.supported_dtypes)
+        lower_kernel(Node.sink(out.store(build(a).cast(dtypes.uint64)).end(idx)).replace(arg=info), PythonRenderer())
 
 
 def test_mul_inserts_rns_ntt_pipeline_python():
@@ -508,23 +509,11 @@ def test_schedule_copy_and_add_on_cuda_ir():
     assert len(copy_ops) >= 1
     assert all(call.src[0].device == "cuda:0" for call in copy_ops)
 
-    # Compute calls have body=SINK(STORE(PARAM, computation), ...)
-    # The ADD may be wrapped in MOD_REDUCE, so check recursively
-    def contains_add(node):
-        if node.op is Op.ADD:
-            return True
-        return any(contains_add(s) for s in node.src)
-
-    def is_add_kernel(call):
-        root = call.src[0]
-        if root.op is not Op.SINK or not root.src:
-            return False
-        store = root.src[0]
-        if store.op is not Op.STORE or len(store.src) < 2:
-            return False
-        return contains_add(store.src[1])
-
-    add_kernels = [call for call in linear.src if is_add_kernel(call)]
+    add_kernels = [
+        call
+        for call in linear.src
+        if call.body.op is Op.SINK and any(n.op is Op.ADD for n in call.body.toposort(gate=lambda n: n.op is not Op.INDEX))
+    ]
     assert len(add_kernels) >= 1
     assert all(isinstance(call.src[0].arg, KernelInfo) and call.src[0].arg.device == "cuda:0" for call in add_kernels)
 
@@ -778,7 +767,7 @@ class TestToRingView:
         """
         Regression: when a quotient TO_RING view stays fused over a compute chain
         whose NTT inputs were already materialized, the final kernel must still
-        index those inputs with the view offset instead of reading from plain GIDX.
+        index those inputs with the view offset instead of reading from the work item index.
         """
         large_ring = large_prime_ring(8)
         small_ring = large_ring[2:6]
@@ -801,11 +790,11 @@ class TestToRingView:
             n.op is Op.INDEX
             and len(n.src) == 2
             and n.src[1].op is Op.ADD
-            and any(s.op is Op.GIDX for s in n.src[1].src)
+            and any(s.op is Op.RANGE and s.axis_type is AxisType.WEAK for s in n.src[1].src)
             and any(s.const_val == offset for s in n.src[1].src)
             for n in final_kernel.toposort()
         )
-        assert has_offset_index, "expected fused quotient view to load realized inputs at GIDX + view_offset"
+        assert has_offset_index, "expected fused quotient view to load realized inputs at idx + view_offset"
 
     def test_fused_to_ring_view_over_compute_reduces_before_store(self):
         """
@@ -916,7 +905,7 @@ def test_indexify_view_over_lowered_constant(dom):
     """Ring lowering keeps the constant's domain marker for quotient-view indexing."""
     ring = large_prime_ring(8)
     constant = Node.const(7).as_ring(ring, dom)
-    idx = Node.gidx(ring[2:4].storage_size)
+    idx = Node.range(ring[2:4].storage_size, 0, AxisType.WEAK)
     lowered = rewrite(constant, lower_ring(analyze_ring_lowering(constant), idx), bottom_up=True)
     view = lowered.to_ring(ring[2:4])
     indexed = rewrite(view, indexify(idx))
@@ -930,7 +919,7 @@ def test_indexify_view_over_lowered_constant(dom):
 def test_kernel_rejects_invalid_store_structure(specialized, case):
     ring = large_prime_ring(8)[:1]
     output, source = [Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "python")) for i in range(2)]
-    idx = Node.gidx(ring.storage_size)
+    idx = Node.range(ring.storage_size, 0, AxisType.WEAK)
     value = Node(Op.NTT, ring.dtype, src=(source,)) if specialized else source.index(idx).load()
     stores = {
         "empty": (),
@@ -942,7 +931,7 @@ def test_kernel_rejects_invalid_store_structure(specialized, case):
     }
     ast = Node(Op.SINK, src=stores[case], arg=KernelInfo("python", ring, Domain.NTT))
     with pytest.raises(ValueError, match="Invalid IR node"):
-        lower_kernel(ast, PythonRenderer.supported_dtypes)
+        lower_kernel(ast, PythonRenderer())
 
 
 @pytest.mark.parametrize(
@@ -979,7 +968,7 @@ def test_kernel_rejects_invalid_specialized_operation(build):
     output = Node(Op.PARAM, value.dtype, arg=ParamArg(0, ring.storage_size, "python"))
     ast = Node.sink(output.store(value)).replace(arg=KernelInfo("python", ring, Domain.NTT))
     with pytest.raises(ValueError, match="Invalid IR node"):
-        lower_kernel(ast, PythonRenderer.supported_dtypes)
+        lower_kernel(ast, PythonRenderer())
 
 
 @pytest.mark.parametrize(
@@ -1004,7 +993,7 @@ def test_kernel_rejects_incompatible_to_ring_parameters(src, input_size, output_
 def test_generated_spec_rejects_sink_as_index():
     ring = large_prime_ring(8)[:1]
     output, source = [Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "python")) for i in range(2)]
-    idx = Node.gidx(ring.storage_size)
+    idx = Node.range(ring.storage_size, 0, AxisType.WEAK)
     invalid_index = Node(Op.SINK, dtypes.index, src=(idx,))
     ast = Node.sink(output.index(invalid_index).store(source.index(idx).load())).replace(arg=KernelInfo("python", ring, Domain.NTT))
     with pytest.raises(ValueError, match="Invalid IR node"):
@@ -1014,20 +1003,20 @@ def test_generated_spec_rejects_sink_as_index():
 def test_generated_kernel_requires_indexed_store():
     ring = large_prime_ring(8)[:1]
     output, source = [Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "python")) for i in range(2)]
-    value = source.index(Node.gidx(ring.storage_size)).load()
+    value = source.index(Node.range(ring.storage_size, 0, AxisType.WEAK)).load()
     ast = Node.sink(output.store(value)).replace(arg=KernelInfo("python", ring, Domain.NTT))
     with pytest.raises(ValueError, match="Invalid IR node: Op.STORE"):
-        lower_kernel(ast, PythonRenderer.supported_dtypes)
+        lower_kernel(ast, PythonRenderer())
 
 
 def test_kernel_rejects_conflicting_parameter_definitions():
     ring = large_prime_ring(128, dtypes.uint32)[:1]
-    idx = Node.gidx(ring.storage_size)
+    idx = Node.range(ring.storage_size, 0, AxisType.WEAK)
     output = Node(Op.PARAM, ring.dtype, arg=ParamArg(0, ring.storage_size, "python"))
     inputs = [Node(Op.PARAM, ring.dtype, arg=ParamArg(1, size, "python")).index(idx).load() for size in (ring.storage_size, ring.storage_size * 2)]
-    ast = Node(Op.SINK, src=(output.index(idx).store(inputs[0] + inputs[1]),), arg=KernelInfo("python", ring, Domain.NTT))
+    ast = Node(Op.SINK, src=(output.index(idx).store(inputs[0] + inputs[1]).end(idx),), arg=KernelInfo("python", ring, Domain.NTT))
     with pytest.raises(ValueError, match="one PARAM definition per slot"):
-        lower_kernel(ast, PythonRenderer.supported_dtypes)
+        lower_kernel(ast, PythonRenderer())
 
 
 @pytest.mark.parametrize(
@@ -1052,9 +1041,9 @@ def test_execution_uses_bound_outputs_without_return_values(device, op):
         # Slot 1 has no execution binding. Only slots 0 and 2 belong to this kernel.
         inputs = (src, Node.param(99, src), out)
         target, operand = Node.param(2, out), Node.param(0, src)
-        idx = Node.gidx(ring.storage_size)
+        idx = Node.range(ring.storage_size, 0, AxisType.WEAK)
         store = target.index(idx).store(operand.index(idx).load())
-        ast = Node(Op.SINK, src=(store,), arg=KernelInfo(device, ring, Domain.NTT))
+        ast = Node(Op.SINK, src=(store.end(idx),), arg=KernelInfo(device, ring, Domain.NTT))
     else:
         inputs = (out, src)
         ast = Node.param(1, src).copy_to_device(device)

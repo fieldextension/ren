@@ -4,7 +4,7 @@ import pytest
 from ren.buffer import Buffer
 from ren.device import Device
 from ren.dtype import dtypes
-from ren.ir import Node, Op
+from ren.ir import AxisType, Node, Op
 from ren.ir.node import KernelInfo, ParamArg
 from ren.ir.spec import validate_kernel
 from ren.ring import Domain
@@ -20,7 +20,7 @@ def device(request):
 @pytest.mark.parametrize("outputs", [1, 2])
 def test_generated_kernel_indexing_and_conditionals(device, dtype, outputs):
     ring = large_prime_ring(128, dtype)[:3]
-    idx = Node.gidx(ring.storage_size)
+    idx = Node.range(ring.storage_size, 0, AxisType.WEAK)
     sizes = [ring.storage_size] * outputs + [ring.storage_size + ring.n, ring.storage_size]
     slots = [Node(Op.PARAM, dtype, arg=ParamArg(i, size, device)) for i, size in enumerate(sizes)]
     left = slots[-2].index(idx + ring.n).load()
@@ -32,7 +32,11 @@ def test_generated_kernel_indexing_and_conditionals(device, dtype, outputs):
     at_start = Node(Op.CMPEQ, dtypes.bool, src=(Node(Op.MOD, dtypes.index, src=(idx, n)), Node.const(0, dtypes.index)))
     value = Node(Op.WHERE, dtype, src=(at_start, left, (left + right).mod_reduce(None)))
     values = [value, (-value).mod_reduce(None)]
-    ast = Node(Op.SINK, src=tuple(s.index(rotated).store(v) for s, v in zip(slots[:outputs], values)), arg=KernelInfo(device, ring, Domain.COEFF))
+    ast = Node(
+        Op.SINK,
+        src=(Node.sink(*(s.index(rotated).store(v) for s, v in zip(slots[:outputs], values))).end(idx),),
+        arg=KernelInfo(device, ring, Domain.COEFF),
+    )
     backend = Device[device]
     bufs = [Buffer(device, size * dtype.itemsize) for size in sizes]
     np_dtype = np.uint32 if dtype is dtypes.uint32 else np.uint64
@@ -58,18 +62,16 @@ def test_generic_multi_output_kernel_executes_load_and_add(device, dtype, materi
     backend = Device[device]
     source_ring = large_prime_ring(128, dtype)[:3]
     ring = source_ring[start : start + 1]
-    idx = Node.gidx(ring.storage_size)
+    idx = Node.range(ring.storage_size, 0, AxisType.WEAK)
     slots = [Node(Op.PARAM, dtype, arg=ParamArg(i, (source_ring if i in (1, 2) else ring).storage_size, device)) for i in range(4)]
     load_idx = idx + start * ring.n if start else idx
     a, b = (s.index(load_idx).load() for s in slots[1:3])
     value = (a + b).mod_reduce(None)
-    stores = (slots[0].index(idx).store(a), slots[3].index(idx).store(value))
-    ast = Node(Op.SINK, src=stores, arg=KernelInfo(device, ring, Domain.NTT))
     if materialized:
-        defined = a.after(a)
-        ast = ast.replace(
-            src=(slots[0].index(idx).store(defined), slots[3].index(idx).store((defined + b).mod_reduce(None).after(defined).mod_reduce(None)))
-        )
+        a = a.after(a)
+        value = (a + b).mod_reduce(None).after(a).mod_reduce(None)
+    stores = Node.sink(slots[0].index(idx).store(a), slots[3].index(idx).store(value))
+    ast = Node(Op.SINK, src=(stores.end(idx),), arg=KernelInfo(device, ring, Domain.NTT))
     bufs = [Buffer(device, slot.arg.size * dtype.itemsize) for slot in slots]
     np_dtype = np.uint32 if dtype is dtypes.uint32 else np.uint64
     left = np.arange(source_ring.storage_size, dtype=np_dtype)
@@ -85,12 +87,12 @@ def test_generic_multi_output_kernel_executes_load_and_add(device, dtype, materi
 
 def test_generated_outputs_keep_their_own_dtype(device):
     ring = large_prime_ring(128, dtypes.uint64)[:1]
-    idx = Node.gidx(ring.storage_size)
+    idx = Node.range(ring.storage_size, 0, AxisType.WEAK)
     types = (dtypes.uint64, dtypes.uint32, dtypes.uint64)
     slots = [Node(Op.PARAM, dtype, arg=ParamArg(i, ring.storage_size, device)) for i, dtype in zip((0, 2, 3), types)]
     value = slots[0].index(idx).load()
     stores = (slots[1].index(idx).store(value.cast(dtypes.uint32)), slots[2].index(idx).store(value >> 32))
-    ast = Node(Op.SINK, src=stores, arg=KernelInfo(device, ring, Domain.NTT))
+    ast = Node(Op.SINK, src=(Node.sink(*stores).end(idx),), arg=KernelInfo(device, ring, Domain.NTT))
     source = np.arange(ring.storage_size, dtype=np.uint64) * (2**32 + 3) + (2**32 - 1)
     buffers = [Buffer(device, ring.storage_size * dtype.itemsize) for dtype in types]
     buffers[0].copyin(memoryview(source).cast("B"))
@@ -106,10 +108,10 @@ def test_packed_output_stores_share_one_parameter(device):
     ring = large_prime_ring(128, dtypes.uint32)[:2]
     extent = ring.storage_size
     out = Node(Op.PARAM, ring.dtype, arg=ParamArg(0, 2 * extent, device))
-    idx = Node.gidx(ring.storage_size)
+    idx = Node.range(ring.storage_size, 0, AxisType.WEAK)
     value = idx.cast(ring.dtype)
     stores = (out.index(idx).store(value), out.index(idx + extent).store(value + 1))
-    kernel = Node(Op.SINK, src=stores, arg=KernelInfo(device, ring, Domain.COEFF))
+    kernel = Node(Op.SINK, src=(Node.sink(*stores).end(idx),), arg=KernelInfo(device, ring, Domain.COEFF))
     buffer = Buffer(device, 2 * ring.nbytes)
     run_kernel(kernel, [buffer])
     Device[device].synchronize()
@@ -121,8 +123,8 @@ def test_packed_output_stores_share_one_parameter(device):
 def test_packed_output_requires_disjoint_in_bounds_writes(offset):
     ring = large_prime_ring(128, dtypes.uint32)[:2]
     out = Node(Op.PARAM, ring.dtype, arg=ParamArg(0, 2 * ring.storage_size, "python"))
-    idx = Node.gidx(ring.storage_size)
+    idx = Node.range(ring.storage_size, 0, AxisType.WEAK)
     stores = (out.index(idx).store(Node.const(0, ring.dtype)), out.index(idx + offset).store(Node.const(1, ring.dtype)))
-    kernel = Node(Op.SINK, src=stores, arg=KernelInfo("python", ring, Domain.COEFF))
+    kernel = Node(Op.SINK, src=(Node.sink(*stores).end(idx),), arg=KernelInfo("python", ring, Domain.COEFF))
     with pytest.raises(ValueError, match="disjoint in-bounds stores"):
         validate_kernel(tuple(kernel.toposort()))

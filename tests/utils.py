@@ -10,7 +10,7 @@ from flint import fmpz_poly
 from ren.buffer import Buffer
 from ren.dtype import DType, dtypes
 from ren.poly import Poly
-from ren.ir import Node, Op
+from ren.ir import AxisType, Node, Op
 from ren.ir.node import KernelInfo, ParamArg
 from ren.ring import RingSpec
 from ren.ckks import Ciphertext, encrypt, encode
@@ -144,8 +144,8 @@ def schedule_for(*outputs: Node) -> Node:
 def call_op(call: Node) -> Op:
     """Return the operation computed by a CALL body."""
     body = call.body
-    if body.op is Op.SINK and body.src and body.src[0].op is Op.STORE:
-        return body.src[0].src[1].op
+    if body.op is Op.SINK and body.stores:
+        return body.stores[0].src[1].op
     return body.op
 
 
@@ -187,11 +187,11 @@ def eval_scalar(build: Callable[..., Node], columns: Sequence[Sequence[int]], dt
     from ren.device import Device
 
     count = len(columns[0])
-    gidx = Node.gidx(count)
-    value = build(*(Node(Op.PARAM, dtype, arg=ParamArg(i + 1, count, Device.DEFAULT)).index(gidx).load() for i in range(len(columns))))
+    idx = Node.range(count, 0, AxisType.WEAK)
+    value = build(*(Node(Op.PARAM, dtype, arg=ParamArg(i + 1, count, Device.DEFAULT)).index(idx).load() for i in range(len(columns))))
     out_dtype = value.dtype
-    store = Node(Op.PARAM, out_dtype, arg=ParamArg(0, count, Device.DEFAULT)).index(gidx).store(value)
-    ast = Node(Op.SINK, dtypes.void, (store,), KernelInfo(Device.DEFAULT, ring))
+    store = Node(Op.PARAM, out_dtype, arg=ParamArg(0, count, Device.DEFAULT)).index(idx).store(value)
+    ast = Node(Op.SINK, dtypes.void, (store.end(idx),), KernelInfo(Device.DEFAULT, ring))
 
     def buffer(dt: DType, data: Sequence[int] | None = None) -> Buffer:
         buf = Buffer(Device.DEFAULT, count * dt.itemsize).ensure_allocated()

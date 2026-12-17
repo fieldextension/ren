@@ -5,7 +5,7 @@ from ren.dtype import DType, dtypes
 from ren.engine.pattern import pat, rules
 from ren.ir import Op
 from ren.ir.node import Node
-from ren.ir.call import get_output_slots, program_bindings
+from ren.ir.call import program_bindings, store_target
 
 
 def _c_type(dtype: DType) -> str:
@@ -49,7 +49,6 @@ cstyle_rules = rules([
     (pat.buf.index(pat.idx), lambda buf, idx, values: f"{values[buf]}[{values[idx]}]"),
     (pat.ptr.load(), lambda ptr, values: values[ptr]),
     (pat.ptr.store(pat.value), lambda ptr, value, values: f"{values[ptr]} = {values[value]};"),
-    (pat(Op.GIDX), lambda values: "idx"),
     (pat.n(_ALU_FORMATS), lambda n, values: _ALU_FORMATS[n.op].format(*(values[s] for s in n.src))),
 ])
 
@@ -67,7 +66,7 @@ def c_array(name: str, values, dtype: str) -> str:
 
 
 class CStyleRenderer:
-    """Renders a lowered kernel's scalar program as C statements over `idx`.
+    """Renders a lowered kernel's scalar program as C statements.
 
     Targets supply the function around the statements and add rules for the spellings that differ.
     """
@@ -76,8 +75,8 @@ class CStyleRenderer:
     _rules = cstyle_rules
 
     def render_body(self, nodes: Sequence[Node]) -> tuple[list[str], str, list[str]]:
-        """Return the table declarations, the parameter list, and the statements for element `idx`."""
-        outputs = set(get_output_slots(nodes[-1]))
+        """Return the table declarations, the parameter list, and the kernel statements."""
+        writable = {store_target(n) for n in nodes if n.op is Op.STORE}
         materialize = {s for n in nodes if n.op is Op.AFTER for s in n.src[1:]}
         child_count = Counter(child for n in nodes for child in n.src if n.op is not Op.CAST or child.op is not Op.CONST)
         expr_for: dict[Node, str] = {}
@@ -99,7 +98,7 @@ class CStyleRenderer:
         for n in nodes:
             if n.op is Op.PARAM:
                 name = expr_for[n] = f"buf{n.arg.slot}"
-                params.append(f"{n.dtype.name}* {name}" if n.arg.slot in outputs else f"const {n.dtype.name}* __restrict__ {name}")
+                params.append(f"{n.dtype.name}* {name}" if n in writable else f"const {n.dtype.name}* __restrict__ {name}")
                 continue
             if n.op is Op.CONST_ARRAY:
                 name = expr_for[n] = f"table{len(tables)}"
@@ -114,7 +113,7 @@ class CStyleRenderer:
                 lines.append(f"{indent}{_c_type(n.dtype)} reg{n.arg.slot}[{n.arg.size}];")
                 continue
             if n.op is Op.RANGE:
-                var = expr_for[n] = f"i{n.arg}"
+                var = expr_for[n] = f"i{n.axis_id}"
                 lines.append(f"{indent}for ({_c_type(n.dtype)} {var} = 0; {var} < {expr_for[n.src[0]]}; {var}++) {{")
                 indent += "  "
                 continue
@@ -130,14 +129,15 @@ class CStyleRenderer:
                     raise NotImplementedError(f"Unsupported scalar operation: {n.op}")
                 expr = render(values=expr_for)
             expr_for[n] = expr
-            if n.op is Op.INDEX or (n.op is Op.AFTER and (n.src[0] in materialize or n.base.op is Op.BUFFER)):
+            if n.op in {Op.INDEX, Op.GIDX} or (n.op is Op.AFTER and (n.src[0] in materialize or n.base.op is Op.BUFFER)):
                 continue
             if n.op is Op.STORE:
                 lines.append(indent + expr)
             # A register can change after a LOAD, so the value is read where the LOAD is placed.
             elif (
                 n in materialize
-                or (n.op is not Op.GIDX and (child_count[n] > 1 or (n in hoisted and n.const_val is None)))
+                or child_count[n] > 1
+                or (n in hoisted and n.const_val is None)
                 or (n.op is Op.LOAD and n.src[0].src[0].base.op is Op.BUFFER)
             ):
                 var = f"t{len(lines)}"

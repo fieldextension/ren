@@ -3,7 +3,16 @@ from collections.abc import Iterable, Sequence
 from ren.utils import unwrap
 
 from .node import Node
-from .op import Op
+from .op import AxisType, Op
+
+
+def split_work_range(sink: Node) -> tuple[Node | None, tuple[Node, ...]]:
+    """Separate the independent outer range, if present, from the effects of one iteration."""
+    if len(sink.src) == 1 and (end := sink.src[0]).op is Op.END:
+        body, idx = end.src
+        if idx.axis_type is AxisType.WEAK:
+            return idx, body.src if body.op is Op.SINK else (body,)
+    return None, sink.src
 
 
 def iteration_size(nodes: Iterable[Node]) -> int:
@@ -30,4 +39,4 @@ def range_scopes(nodes: Sequence[Node]) -> tuple[dict[Node, frozenset[Node]], di
     return ranges, ends
 
 
-__all__ = ["iteration_size", "range_scopes"]
+__all__ = ["split_work_range", "iteration_size", "range_scopes"]
