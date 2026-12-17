@@ -9,6 +9,7 @@ from ren.backends.python import PythonAllocator
 from ren.ir.node import Node
 from ren.random import ChaChaRng
 
+from . import lowering
 from .compiler import CCompiler
 from .renderer import CRenderer
 
@@ -25,6 +26,7 @@ class CProgram:
 
 class CBackend(Backend):
     renderer = CRenderer()
+    call_lowering = lowering.call_lowering
     device = "c"
 
     def __init__(self) -> None:
