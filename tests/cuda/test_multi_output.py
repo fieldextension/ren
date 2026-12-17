@@ -1,5 +1,4 @@
 import re
-from contextlib import nullcontext
 from functools import reduce
 from operator import add
 from unittest.mock import Mock
@@ -351,20 +350,10 @@ def test_shared_lazy_prefix_can_feed_reduced_and_longer_outputs(dtype):
 @pytest.mark.requires_cuda
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
 @pytest.mark.parametrize("prune", [False, True])
-@pytest.mark.parametrize("graph", [0, 1, "queue"])
+@pytest.mark.parametrize("graph", [1, 0], ids=["graph", "sequential"])
 @pytest.mark.parametrize("terms", [4, 20])
 @pytest.mark.parametrize("function", [False, True])
-def test_sparse_dot_tile_gpu_replay(dtype, prune, graph, terms, function, monkeypatch):
-    from ren.backends.cuda.graph import CUDAQueueGraphRunner
-
-    if graph == "queue":
-        from ren.backends.cuda import api as cuda
-
-        def fail_graph_instantiate(_graph, _stream):
-            raise RuntimeError("forced graph failure")
-
-        monkeypatch.setattr(cuda, "graph_instantiate", fail_graph_instantiate)
-
+def test_sparse_dot_tile_gpu_replay(dtype, prune, graph, terms, function):
     ring = large_prime_ring(128, dtype)[:3]
     rng = np.random.default_rng(987)
     # The two middle rows omit different inputs, so their reductions share only some terms.
@@ -382,14 +371,13 @@ def test_sparse_dot_tile_gpu_replay(dtype, prune, graph, terms, function, monkey
     tiled = ren.jit(traced, prune=prune)
     retained = None
     retained_bytes = None
-    for iteration in range(3):
+    for _ in range(3):
         xs = [Poly(rng.integers(-100, 100, ring.n), ring, "cuda:0").ntt() for _ in range(2 * terms)]
         ren.realize(*xs)
-        with pytest.warns(UserWarning, match="falling back to queue mode") if graph == "queue" and iteration == 0 else nullcontext():
-            with Context(DOT_TILE=0, GRAPH=int(graph != 0)):
-                reference = baseline(*xs)
-            with Context(DOT_TILE=8, GRAPH=int(graph != 0)):
-                actual = tiled(*xs)
+        with Context(DOT_TILE=0, GRAPH=graph):
+            reference = baseline(*xs)
+        with Context(DOT_TILE=8, GRAPH=graph):
+            actual = tiled(*xs)
         actual_bytes = tuple(bytes(p.data()) for p in actual)
         assert actual_bytes == tuple(bytes(p.data()) for p in reference)
         if retained is not None:
@@ -399,9 +387,3 @@ def test_sparse_dot_tile_gpu_replay(dtype, prune, graph, terms, function, monkey
     for fn, expected_outputs in ((baseline, 1), (tiled, 8)):
         plan = next(iter(fn._plans.values()))
         assert max(len(get_output_slots(call.body)) for call in plan.linear.src if call.body.op is not Op.COPY) == expected_outputs
-        runner = plan.runner
-        if graph == 0:
-            assert runner is None
-        else:
-            assert isinstance(runner, CUDAQueueGraphRunner)
-            assert (runner._graph_exec is not None) == (graph == 1)

@@ -1,8 +1,6 @@
 import gc
 from array import array
 import weakref
-from collections.abc import Sequence
-from contextlib import nullcontext
 from unittest.mock import Mock
 
 import pytest
@@ -14,10 +12,8 @@ import ren
 from ren.backends.cuda import api as cuda_api
 from ren.backends.cuda import graph as cuda_graph
 from ren.backends.cuda.backend import CUDABackend
-from ren.backends.cuda.queue import Signal
 from ren.device import Device
-from ren.backends.cuda.deps import compute_deps
-from ren.backends.cuda.graph import CUDAQueueGraphRunner
+from ren.backends.cuda.graph import CUDAGraphRunner
 from ren.buffer import Buffer
 from ren.context import Context
 from ren.dtype import dtypes
@@ -27,74 +23,6 @@ from ren.poly import Poly
 from ren.ring import Domain
 
 from tests.utils import _ring, render_cuda
-
-
-def _buf(size: int, *, offset: int = 0, base: Buffer | None = None) -> Buffer:
-    return base.view(size, offset) if base is not None else Buffer("python", size)
-
-
-def _call(op: Op, bufs: list[Buffer], writes: tuple[int, ...] = (0,)) -> Node:
-    args = tuple(Node.from_buffer(buf, dtypes.uint8) for buf in bufs)
-    body = Node.sink(*(Node.param(i, args[i]).store(Node.const(0, args[i].dtype)) for i in writes)) if op is Op.SINK else Node(op)
-    return Node(Op.CALL, src=(body, *args))
-
-
-def _deps(calls: Sequence[Node]) -> list[list[int]]:
-    return compute_deps(calls, {src: src.buffer for call in calls for src in call.inputs})
-
-
-def test_compute_deps_tracks_every_output():
-    x, a, b, y = [_buf(8) for _ in range(4)]
-    calls = [
-        _call(Op.SINK, [a, x, b], (0, 2)),
-        _call(Op.SINK, [y, b]),
-    ]
-
-    assert _deps(calls) == [[], [0]]
-
-
-def test_compute_deps_ignores_disjoint_views_of_same_arena():
-    arena = _buf(256)
-    left = _buf(64, offset=0, base=arena)
-    right = _buf(64, offset=128, base=arena)
-    src = _buf(64)
-
-    deps = _deps([
-        _call(Op.COPY, [left, src]),
-        _call(Op.SINK, [right, src]),
-    ])
-
-    assert deps == [[], []]
-
-
-def test_compute_deps_tracks_overlapping_views_of_same_arena():
-    arena = _buf(256)
-    written = _buf(96, offset=32, base=arena)
-    read = _buf(96, offset=64, base=arena)
-    src = _buf(96)
-
-    deps = _deps([
-        _call(Op.COPY, [written, src]),
-        _call(Op.SINK, [read, src]),
-    ])
-
-    assert deps == [[], [0]]
-
-
-def test_compute_deps_keeps_unoverwritten_read_ranges():
-    arena = _buf(256)
-    full = _buf(128, offset=0, base=arena)
-    left = _buf(64, offset=0, base=arena)
-    right = _buf(64, offset=64, base=arena)
-    src = _buf(128)
-
-    deps = _deps([
-        _call(Op.SINK, [_buf(128), full]),
-        _call(Op.COPY, [left, src]),
-        _call(Op.COPY, [right, src]),
-    ])
-
-    assert deps == [[], [0], [0]]
 
 
 def test_generated_kernel_name_is_stable():
@@ -116,35 +44,45 @@ def test_generated_kernel_name_is_stable():
     assert "void ren_kernel(" in a
 
 
-def _delay(backend: CUDABackend) -> Signal:
+def _delay(backend: CUDABackend) -> int:
     cuda_api.ctx_set_current(backend.context)
     delay = backend._compile(
         "__attribute__((global)) void delay() { unsigned long long start = clock64(); while (clock64() - start < 1000000000ULL) {} }",
         "delay",
     )
-    done = Signal()
+    done = cuda_api.event_create()
     backend.synchronize()
-    cuda_api.launch_kernel(delay, (1,), (1,), [], backend.compute_queue.stream)
-    backend.compute_queue.signal(done)
+    cuda_api.launch_kernel(delay, (1,), (1,), [], backend.stream)
+    cuda_api.event_record(done, backend.stream)
 
     return done
 
 
 @pytest.mark.requires_cuda
-@pytest.mark.parametrize("fallback", [False, True], ids=["graph", "queue"])
-def test_jit_reuses_allocations_with_gpu_work_pending(monkeypatch, fallback):
+def test_jit_propagates_graph_construction_errors(monkeypatch):
+    ring = _ring(64, [60])
+    x = Poly([2] * ring.n, ring, device="cuda:0").realize()
+    add_one = ren.jit(lambda x: x + 1)
+    monkeypatch.setattr(cuda_api, "graph_instantiate", Mock(side_effect=RuntimeError("graph failed")))
+    with Context(GRAPH=1), pytest.raises(RuntimeError, match="graph failed"):
+        add_one(x)
+    with Context(GRAPH=0):
+        assert add_one(x).tolist() == [3] + [2] * (ring.n - 1)
+
+
+@pytest.mark.requires_cuda
+@pytest.mark.parametrize("graph", [1, 0], ids=["graph", "sequential"])
+def test_jit_reuses_allocations_with_gpu_work_pending(graph):
     ring = _ring(64, [60])
     backend = Device["cuda:0"]
     assert isinstance(backend, CUDABackend)
-    if fallback:
-        monkeypatch.setattr(cuda_api, "graph_instantiate", Mock(side_effect=RuntimeError("forced graph failure")))
 
     @ren.jit
     def add_one(poly):
         return poly + 1
 
     x = Poly([2] * ring.n, ring, device="cuda:0").realize()
-    with pytest.warns(UserWarning, match="falling back to queue mode") if fallback else nullcontext():
+    with Context(GRAPH=graph):
         add_one(x)
     retained = add_one(x)
     # Reserve all storage before the delay: cudaMalloc can synchronize the device.
@@ -161,14 +99,14 @@ def test_jit_reuses_allocations_with_gpu_work_pending(monkeypatch, fallback):
             outputs.append(add_one(temporary))
             del temporary
             assert buffer_ref() is None
-            # Reuse the released input on the copy queue while its readers are pending.
+            # Overwrite the released input while its readers are pending.
             replacement = Poly([9] * ring.n, ring, device="cuda:0").realize()
             assert replacement.node.base.buffer._buf == address
             del replacement
-        assert cuda_api._drv.cuEventQuery(done._event)[0] == cuda_api._drv.CUresult.CUDA_ERROR_NOT_READY
+        assert cuda_api._drv.cuEventQuery(done)[0] == cuda_api._drv.CUresult.CUDA_ERROR_NOT_READY
     finally:
         backend.synchronize()
-        done.close()
+        cuda_api.event_destroy(done)
     assert retained.tolist() == [3] + [2] * (ring.n - 1)
     assert all(output.tolist() == [4] + [2] * (ring.n - 1) for output in outputs)
 
@@ -187,16 +125,16 @@ def test_jit_collection_preserves_active_cuda_context():
 
     cuda_api.ctx_set_current(destination.context)
     gc.collect()
-    signal = Signal()
+    event = cuda_api.event_create()
     try:
-        destination.compute_queue.signal(signal)
-        signal.synchronize()
+        cuda_api.event_record(event, destination.stream)
+        cuda_api.event_synchronize(event)
     finally:
-        signal.close()
+        cuda_api.event_destroy(event)
 
 
 @pytest.mark.requires_multi_gpu
-def test_graph_replays_peer_and_host_copies_with_unallocated_peer_source():
+def test_graph_peer_and_host_copies_with_unallocated_peer_source():
     peer = Node.from_buffer(Buffer("cuda:0", 4, BufferSpec(nolru=True)), dtypes.uint8)
     host = Buffer("python", 4)
     host_param = Node.param(0, Node.from_buffer(host, dtypes.uint8))
@@ -205,9 +143,8 @@ def test_graph_replays_peer_and_host_copies_with_unallocated_peer_source():
         Node.param(1, src).copy_to_device(dst.device).call(Node.from_buffer(dst, dtypes.uint8), src)
         for dst, src in zip(outputs, (peer, host_param), strict=True)
     )
-    runner = CUDAQueueGraphRunner(Node(Op.LINEAR, src=calls), [host])
+    runner = CUDAGraphRunner(Node.linear(*calls), [host])
     try:
-        assert runner._graph_exec is not None
         peer.buffer.copyin(memoryview(b"peer"))
         host.copyin(memoryview(b"host"))
         runner([host])
@@ -217,13 +154,10 @@ def test_graph_replays_peer_and_host_copies_with_unallocated_peer_source():
 
 
 @pytest.mark.requires_multi_gpu
-@pytest.mark.parametrize("fallback", [False, True], ids=["graph", "queue"])
 @pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
-def test_cross_device_copies_release_source_before_destination_compute(monkeypatch, fallback, dynamic):
+def test_cross_device_copies_release_source_before_destination_compute(dynamic):
     source, destination = Device["cuda:0"], Device["cuda:1"]
     assert isinstance(source, CUDABackend) and isinstance(destination, CUDABackend)
-    if fallback:
-        monkeypatch.setattr(cuda_api, "graph_instantiate", Mock(side_effect=RuntimeError("forced graph failure")))
 
     kernel_source = """__attribute__((global)) void delayed_add(unsigned int *out, const unsigned int *a, const unsigned int *b,
                                                    unsigned long long cycles) {
@@ -232,7 +166,7 @@ def test_cross_device_copies_release_source_before_destination_compute(monkeypat
           for (int i = 0; i < 4; ++i) out[i] = a[i] + b[i];
         }"""
     cuda_api.ctx_set_current(destination.context)
-    done = Signal()
+    done = cuda_api.event_create()
     inputs = [Buffer(source.device, 8 * dtypes.uint32.itemsize).ensure_allocated() for _ in range(2)]
     left, right, output = [Buffer(destination.device, 4 * dtypes.uint32.itemsize).ensure_allocated() for _ in range(3)]
     input_node = Node.from_buffer(inputs[0], dtypes.uint32)
@@ -252,36 +186,32 @@ def test_cross_device_copies_release_source_before_destination_compute(monkeypat
 
     # Delay the second copy, then keep computing after both copies have finished.
     calls = (copy(left, a), compute(right, left, left, 100000000), copy(right, b), compute(output, left, right, 1000000000))
-    with pytest.warns(UserWarning, match="falling back to queue mode") if fallback else nullcontext():
-        runner = CUDAQueueGraphRunner(Node(Op.LINEAR, src=calls), [inputs[0]])
-    assert (runner._graph_exec is None) == fallback
+    runner = CUDAGraphRunner(Node.linear(*calls), [inputs[0]])
     try:
         for iteration in range(3):
             src = inputs[iteration % 2] if dynamic else inputs[0]
             values = array("I", range(iteration * 10, iteration * 10 + 8))
             src.copyin(memoryview(values))
             runner([src])
-            destination.compute_queue.signal(done)
+            cuda_api.event_record(done, destination.stream)
             # Reuse the source while the destination is still computing on its copies.
             src.copyin(memoryview(array("I", [99] * 8)))
             source.synchronize()
-            assert cuda_api._drv.cuEventQuery(done._event)[0] == cuda_api._drv.CUresult.CUDA_ERROR_NOT_READY
+            assert cuda_api._drv.cuEventQuery(done)[0] == cuda_api._drv.CUresult.CUDA_ERROR_NOT_READY
             assert list(output.as_buffer().cast("I")) == [values[i] + values[i + 4] for i in range(4)]
     finally:
         source.synchronize()
         destination.synchronize()
         runner.close()
-        done.close()
+        cuda_api.event_destroy(done)
 
 
 @pytest.mark.requires_multi_gpu
-@pytest.mark.parametrize("mode", ["graph", "queue", "eager"])
-def test_cross_device_copy_protects_reused_source(monkeypatch, mode):
+@pytest.mark.parametrize("mode", ["graph", "sequential", "eager"])
+def test_cross_device_copy_protects_reused_source(mode):
     ring = _ring(64, [60])
     source, destination = Device["cuda:0"], Device["cuda:1"]
     assert isinstance(source, CUDABackend) and isinstance(destination, CUDABackend)
-    if mode == "queue":
-        monkeypatch.setattr(cuda_api, "graph_instantiate", Mock(side_effect=RuntimeError("forced graph failure")))
 
     @ren.jit
     def produce(poly):
@@ -292,7 +222,7 @@ def test_cross_device_copy_protects_reused_source(monkeypatch, mode):
 
     consume = copy if mode == "eager" else ren.jit(copy)
     a, b = [Poly([value] * ring.n, ring, device="cuda:0").realize() for value in (2, 9)]
-    with pytest.warns(UserWarning, match="falling back to queue mode") if mode == "queue" else nullcontext():
+    with Context(GRAPH=int(mode != "sequential")):
         consume(produce(a)).realize()
     consume(produce(a)).realize()
     for backend in (source, destination):
@@ -308,26 +238,24 @@ def test_cross_device_copy_protects_reused_source(monkeypatch, mode):
             outputs.append(consume(temporary).realize())
             del temporary
             cuda_api.ctx_set_current(destination.context)
-            assert cuda_api._drv.cuEventQuery(done._event)[0] == cuda_api._drv.CUresult.CUDA_ERROR_NOT_READY
+            assert cuda_api._drv.cuEventQuery(done)[0] == cuda_api._drv.CUresult.CUDA_ERROR_NOT_READY
             replacements.append(produce(b))
             assert replacements[-1].node.base.buffer._buf == address
     finally:
         source.synchronize()
         destination.synchronize()
-        done.close()
+        cuda_api.event_destroy(done)
     assert all(output.tolist() == [4] + [2] * (ring.n - 1) for output in outputs)
     assert all(replacement.tolist() == [10] + [9] * (ring.n - 1) for replacement in replacements)
 
 
 @pytest.mark.requires_multi_gpu
-@pytest.mark.parametrize("fallback", [False, True], ids=["graph", "queue"])
-def test_bidirectional_replays_protect_reused_sources(monkeypatch, fallback):
+@pytest.mark.parametrize("graph", [1, 0], ids=["graph", "sequential"])
+def test_bidirectional_replays_protect_reused_sources(graph):
     ring = _ring(64, [60])
     zero, one = Device["cuda:0"], Device["cuda:1"]
     assert isinstance(zero, CUDABackend) and isinstance(one, CUDABackend)
     backends = (zero, one)
-    if fallback:
-        monkeypatch.setattr(cuda_api, "graph_instantiate", Mock(side_effect=RuntimeError("forced graph failure")))
 
     @ren.jit
     def to_one(poly):
@@ -341,13 +269,9 @@ def test_bidirectional_replays_protect_reused_sources(monkeypatch, fallback):
     producers = (ren.jit(lambda x: x + 1), ren.jit(lambda x: x + 1))
     seeds = [Poly([2] * ring.n, ring, device=backend.device).realize() for backend in backends]
     overwrite = [Poly([98, *([99] * (ring.n - 1))], ring, device=backend.device).realize() for backend in backends]
-    with pytest.warns(UserWarning, match="falling back to queue mode") if fallback else nullcontext():
+    with Context(GRAPH=graph):
         for transfer, producer, seed in zip(transfers, producers, seeds, strict=True):
             transfer(producer(seed))
-    for transfer in transfers:
-        runner = next(iter(transfer._plans.values())).runner
-        assert isinstance(runner, CUDAQueueGraphRunner)
-        assert (runner._graph_exec is None) == fallback
     # Collect old buffers now. Freeing one with a lower address during the loop
     # could change which address the allocator reuses.
     gc.collect()
@@ -357,7 +281,7 @@ def test_bidirectional_replays_protect_reused_sources(monkeypatch, fallback):
         reserve = [Buffer(backend.device, ring.nbytes).ensure_allocated() for _ in range(16)]
         del reserve
         backend.synchronize()
-    signals = [_delay(backend) for backend in backends]
+    events = [_delay(backend) for backend in backends]
     replacements = []
     copied = []
     try:
@@ -372,11 +296,11 @@ def test_bidirectional_replays_protect_reused_sources(monkeypatch, fallback):
             replacements.append(replacement)
             current = producers[1 - source](result)
             del result
-        assert all(cuda_api._drv.cuEventQuery(signal._event)[0] == cuda_api._drv.CUresult.CUDA_ERROR_NOT_READY for signal in signals)
+        assert all(cuda_api._drv.cuEventQuery(event)[0] == cuda_api._drv.CUresult.CUDA_ERROR_NOT_READY for event in events)
     finally:
-        for backend, signal in zip(backends, signals, strict=True):
+        for backend, event in zip(backends, events, strict=True):
             backend.synchronize()
-            signal.close()
+            cuda_api.event_destroy(event)
         for transfer in transfers:
             transfer.clear_jit()
     assert current.tolist() == [19] + [2] * (ring.n - 1)
@@ -384,28 +308,20 @@ def test_bidirectional_replays_protect_reused_sources(monkeypatch, fallback):
 
 
 @pytest.mark.requires_cuda
-@pytest.mark.parametrize("fallback", [False, True], ids=["graph", "queue"])
+@pytest.mark.parametrize("graph", [1, 0], ids=["graph", "sequential"])
 @pytest.mark.parametrize("source_device", ["python", "cuda:0"])
-def test_graph_runner_copy_then_compute(monkeypatch: pytest.MonkeyPatch, fallback: bool, source_device: str):
+def test_jit_copy_then_compute(monkeypatch: pytest.MonkeyPatch, graph: int, source_device: str):
     ring = _ring(64, [60])
 
     @ren.jit
     def copy_and_add(poly):
         return poly.to("cuda:0") + 1
 
-    build_sync = Mock(wraps=cuda_graph._build_queue_sync)
-    monkeypatch.setattr(cuda_graph, "_build_queue_sync", build_sync)
-    if fallback:
-        monkeypatch.setattr(cuda_api, "graph_instantiate", Mock(side_effect=RuntimeError("forced graph failure")))
-
-    with pytest.warns(UserWarning, match="falling back to queue mode") if fallback else nullcontext():
+    with Context(GRAPH=graph):
         copy_and_add(Poly([0] * ring.n, ring, device=source_device))
 
-    plan = next(iter(copy_and_add._plans.values()))
-    runner = plan.runner
-    assert isinstance(runner, CUDAQueueGraphRunner)
-    assert (runner._graph_exec is None) == fallback
-    assert build_sync.call_count == int(fallback)
+    runner = next(iter(copy_and_add._plans.values())).runner
+    assert isinstance(runner, CUDAGraphRunner) if graph else runner is None
 
     inputs = [Poly([value] * ring.n, ring, device=source_device).realize() for value in (2, 5, 9)]
     record = Mock(wraps=cuda_api.event_record)
@@ -413,7 +329,7 @@ def test_graph_runner_copy_then_compute(monkeypatch: pytest.MonkeyPatch, fallbac
     monkeypatch.setattr(cuda_api, "event_record", record)
     monkeypatch.setattr(cuda_api, "event_synchronize", synchronize)
     outputs = [copy_and_add(poly) for poly in inputs]
-    if not fallback:
+    if graph:
         assert record.call_count == synchronize.call_count == (len(inputs) if source_device == "python" else 0)
     for output, value in zip(outputs, (2, 5, 9), strict=True):
         assert output.tolist() == [value + 1] + [value] * (ring.n - 1)
@@ -421,7 +337,8 @@ def test_graph_runner_copy_then_compute(monkeypatch: pytest.MonkeyPatch, fallbac
 
 
 @pytest.mark.requires_cuda
-def test_graph_runner_static_host_copy_and_kernel():
+@pytest.mark.parametrize("graph", [1, 0], ids=["graph", "sequential"])
+def test_jit_static_host_copy_and_kernel(graph):
     ring = _ring(64, [60])
     source = Poly([3] * ring.n, ring, device="python").realize()
     one = Poly.const(1, ring, device="cuda:0")
@@ -430,10 +347,8 @@ def test_graph_runner_static_host_copy_and_kernel():
     def copy_and_add(scalar):
         return source.to("cuda:0") + scalar
 
-    copy_and_add(one)
-    runner = next(iter(copy_and_add._plans.values())).runner
-    assert isinstance(runner, CUDAQueueGraphRunner)
-    assert runner._graph_exec is not None
+    with Context(GRAPH=graph):
+        copy_and_add(one)
     gc.collect()
     for _ in range(3):
         assert copy_and_add(one).tolist() == [4] + [3] * (ring.n - 1)
@@ -441,29 +356,21 @@ def test_graph_runner_static_host_copy_and_kernel():
 
 
 @pytest.mark.requires_cuda
-@pytest.mark.parametrize("mode", ["graph", "queue"])
+@pytest.mark.parametrize("graph", [1, 0], ids=["graph", "sequential"])
 @pytest.mark.parametrize("source_device", ["python", pytest.param("cuda:1", marks=pytest.mark.requires_multi_gpu)])
-def test_mixed_copy_compute_replays_fresh_inputs(mode, source_device, monkeypatch: pytest.MonkeyPatch):
+def test_mixed_copy_compute_replays_fresh_inputs(graph, source_device):
     ring = _ring(64, [60])
-
-    if mode == "queue":
-
-        def fail_graph_instantiate(_graph, _stream):
-            raise RuntimeError("forced graph failure")
-
-        monkeypatch.setattr(cuda_api, "graph_instantiate", fail_graph_instantiate)
 
     @ren.jit
     def add_one(poly):
         return poly.to("cuda:0") + 1
 
     retained = None
-    with Context(GRAPH=1):
+    with Context(GRAPH=graph):
         for iteration in range(3):
             values = [iteration * 100 + i for i in range(ring.n)]
             source = Poly(values, ring, source_device).realize()
-            with pytest.warns(UserWarning, match="falling back to queue mode") if mode == "queue" and iteration == 0 else nullcontext():
-                result = add_one(source)
+            result = add_one(source)
             assert result.tolist() == [values[0] + 1, *values[1:]]
             if retained is not None:
                 assert retained.tolist() == [1, *range(1, ring.n)]
@@ -472,9 +379,6 @@ def test_mixed_copy_compute_replays_fresh_inputs(mode, source_device, monkeypatc
 
     plan = next(iter(add_one._plans.values()))
     assert {call.body.op for call in plan.linear.src} == {Op.COPY, Op.PROGRAM}
-    runner = plan.runner
-    assert isinstance(runner, CUDAQueueGraphRunner)
-    assert (runner._graph_exec is not None) == (mode == "graph")
 
 
 @pytest.mark.requires_cuda
@@ -485,33 +389,30 @@ def test_graph_rebinds_output_across_ntt_phases():
     with Context(GRAPH=1):
         outputs = [ntt(Poly(values, ring, device="cuda:0")) for values in inputs]
     runner = next(iter(ntt._plans.values())).runner
-    assert isinstance(runner, CUDAQueueGraphRunner) and runner._graph_exec is not None
+    assert isinstance(runner, CUDAGraphRunner)
     assert [out.tolist() for out in outputs] == inputs
 
 
 @pytest.mark.requires_cuda
-def test_graph_runner_does_not_retain_dynamic_input_buffers():
+@pytest.mark.parametrize("graph", [1, 0], ids=["graph", "sequential"])
+def test_jit_does_not_retain_dynamic_input_buffers(graph):
     ring = _ring(64, [60])
 
     @ren.jit
     def add_one(poly):
         return poly + 1
 
-    def run() -> weakref.ReferenceType[Buffer]:
-        poly = Poly([0] * ring.n, ring).realize()
+    def run(value: int) -> weakref.ReferenceType[Buffer]:
+        poly = Poly([value] * ring.n, ring).realize()
         ref = weakref.ref(poly.node.base.buffer)
-        add_one(poly)
+        assert add_one(poly).tolist()[0] == value + 1
         return ref
 
-    for _ in range(2):
-        ref = run()
-        gc.collect()
-        assert ref() is None
-
-    plan = next(iter(add_one._plans.values()))
-    runner = plan.runner
-    assert isinstance(runner, CUDAQueueGraphRunner)
-    assert runner._graph_exec is not None
+    with Context(GRAPH=graph):
+        for value in (2, 5):
+            ref = run(value)
+            gc.collect()
+            assert ref() is None
 
 
 @pytest.mark.requires_cuda
@@ -529,11 +430,11 @@ def test_graph_runner_resolves_shared_bindings_once_per_replay(monkeypatch: pyte
         doubled = double(poly).realize()
         return doubled, (poly * 3).realize()
 
-    outputs = [jitted(Poly([1] * ring.n, ring))]
+    with Context(GRAPH=1):
+        outputs = [jitted(Poly([1] * ring.n, ring))]
 
     plan = next(iter(jitted._plans.values()))
-    assert isinstance(plan.runner, CUDAQueueGraphRunner)
-    assert plan.runner._graph_exec is not None
+    assert isinstance(plan.runner, CUDAGraphRunner)
 
     resolved = []
     resolve = cuda_graph.resolve_buffer
@@ -556,7 +457,7 @@ def test_graph_runner_resolves_shared_bindings_once_per_replay(monkeypatch: pyte
 
 @pytest.mark.requires_cuda
 @pytest.mark.parametrize("source_device", ["python", "cuda:0"])
-def test_graph_runner_rebinds_copy_views(source_device, cuda_device, monkeypatch: pytest.MonkeyPatch):
+def test_graph_rebinds_copy_views(source_device, cuda_device):
     source = Node.param(0, Node.new_buffer(source_device, 16, dtypes.uint8))
     destination = Node.param(1, Node.new_buffer(cuda_device.device, 12, dtypes.uint8))
 
@@ -566,26 +467,15 @@ def test_graph_runner_rebinds_copy_views(source_device, cuda_device, monkeypatch
         Node(Op.CALL, src=(Node.param(1, src).copy_to_device(cuda_device.device), destination.view(4, offset), src))
         for offset, src in ((0, left), (4, left), (8, right))
     )
-    runner = CUDAQueueGraphRunner(Node(Op.LINEAR, src=calls), [Buffer(source_device, 16), Buffer(cuda_device.device, 12)])
-    assert runner._graph_exec is not None
-    resolved = []
-    resolve = cuda_graph.resolve_buffer
-
-    def tracked_resolve(node, bindings):
-        resolved.append(node)
-        return resolve(node, bindings)
-
-    monkeypatch.setattr(cuda_graph, "resolve_buffer", tracked_resolve)
+    runner = CUDAGraphRunner(Node.linear(*calls), [Buffer(source_device, 16), Buffer(cuda_device.device, 12)])
     outputs = []
     try:
         for seed, offset in ((0, 1), (100, 5)):
             storage = Buffer(source_device, 32)
             storage.copyin(memoryview(bytes(range(seed, seed + 32))))
             output = Buffer(cuda_device.device, 12)
-            resolved.clear()
             runner([storage.view(16, offset), output])
             cuda_device.synchronize()
-            assert set(resolved) == {source, destination} and len(resolved) == 2
             start = seed + offset + 4
             outputs.append((output, list(range(start, start + 4)) * 2 + list(range(start + 4, start + 8))))
 
@@ -597,35 +487,3 @@ def test_graph_runner_rebinds_copy_views(source_device, cuda_device, monkeypatch
             assert list(output.as_buffer()) == expected
     finally:
         runner.close()
-
-
-@pytest.mark.requires_cuda
-def test_graph_runner_queue_fallback_does_not_retain_dynamic_input_buffers(monkeypatch: pytest.MonkeyPatch):
-    ring = _ring(64, [60])
-
-    @ren.jit
-    def add_one(poly):
-        return poly + 1
-
-    def fail_graph_instantiate(_graph, _stream):
-        raise RuntimeError("forced graph failure")
-
-    monkeypatch.setattr(cuda_api, "graph_instantiate", fail_graph_instantiate)
-    with pytest.warns(UserWarning, match="falling back to queue mode"):
-        add_one(Poly([0] * ring.n, ring))
-
-    plan = next(iter(add_one._plans.values()))
-    runner = plan.runner
-    assert isinstance(runner, CUDAQueueGraphRunner)
-    assert runner._graph_exec is None
-
-    def replay() -> weakref.ReferenceType[Buffer]:
-        poly = Poly([1] * ring.n, ring).realize()
-        ref = weakref.ref(poly.node.base.buffer)
-        assert add_one(poly).tolist()[0] == 2
-        return ref
-
-    ref = replay()
-    gc.collect()
-
-    assert ref() is None

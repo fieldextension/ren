@@ -5,7 +5,6 @@ from typing import TYPE_CHECKING
 from ren.allocator import Allocator, BufferSpec
 
 from . import api as cuda
-from .queue import Signal
 
 if TYPE_CHECKING:
     from .backend import CUDABackend
@@ -29,11 +28,8 @@ class CUDAAllocator(Allocator[CUDAPointer]):
         # Pre-allocate rotating staging buffers for async copyin
         cuda.ctx_set_current(backend.context)
         self._staging_bufs: list[int] = [cuda.mem_host_alloc(self.STAGING_SIZE) for _ in range(self.STAGING_COUNT)]
-        self._staging_events: list[Signal] = [Signal() for _ in range(self.STAGING_COUNT)]
+        self._staging_events = [cuda.event_create() for _ in range(self.STAGING_COUNT)]
         self._staging_next: int = 0
-        # Record initial events so event_synchronize works on first use
-        for ev in self._staging_events:
-            ev.record(backend.copy_queue.stream)
 
     def alloc(self, nbytes: int, options: BufferSpec = BufferSpec()) -> CUDAPointer:
         pool = self._cache.get((nbytes, options))
@@ -56,7 +52,7 @@ class CUDAAllocator(Allocator[CUDAPointer]):
         for buf in self._staging_bufs:
             cuda.mem_host_free(buf)
         for ev in self._staging_events:
-            ev.close()
+            cuda.event_destroy(ev)
         self._staging_bufs.clear()
         self._staging_events.clear()
         self._staging_next = 0
@@ -81,24 +77,7 @@ class CUDAAllocator(Allocator[CUDAPointer]):
         if nbytes == 0:
             return
         cuda.ctx_set_current(self.backend.context)
-        # Blanket cross-queue sync (for use outside graph runner).
-        self.backend.compute_queue.signal(self.backend._compute_signal)
-        self.backend.copy_queue.wait(self.backend._compute_signal)
-        self._enqueue_copyin(buf, src)
-        self.backend.copy_queue.signal(self.backend._copy_signal)
-        self.backend.compute_queue.wait(self.backend._copy_signal)
 
-    def _enqueue_copyin(self, buf: CUDAPointer, src: memoryview) -> None:
-        """Enqueue H2D DMA via rotating staging buffers on the copy queue.
-
-        No cross-queue sync — caller handles ordering (either blanket sync
-        in ``_copyin`` or event-based deps in the graph runner).
-        """
-        nbytes = src.nbytes
-        if nbytes == 0:
-            return
-        if not isinstance(src, memoryview):
-            src = memoryview(src)
         # For writable memoryviews, extract the base address once and use
         # pointer arithmetic per chunk (fast path, zero-copy).
         # For readonly memoryviews (e.g. from bytes), from_buffer() is
@@ -110,45 +89,32 @@ class CUDAAllocator(Allocator[CUDAPointer]):
             chunk = min(self.STAGING_SIZE, nbytes - offset)
             idx = self._staging_next
             self._staging_next = (self._staging_next + 1) % self.STAGING_COUNT
-            self._staging_events[idx].synchronize()
+            cuda.event_synchronize(self._staging_events[idx])
             if readonly:
                 ctypes.memmove(int(self._staging_bufs[idx]), bytes(src[offset : offset + chunk]), chunk)
             else:
                 ctypes.memmove(int(self._staging_bufs[idx]), src_base + offset, chunk)
-            self.backend.copy_queue.copy_htod(int(buf) + offset, int(self._staging_bufs[idx]), chunk)
-            self.backend.copy_queue.signal(self._staging_events[idx])
+            cuda.memcpy_htod_async(int(buf) + offset, self._staging_bufs[idx], chunk, self.backend.stream)
+            cuda.event_record(self._staging_events[idx], self.backend.stream)
 
     def _copyout(self, dest: memoryview, buf: CUDAPointer) -> None:
-        nbytes = dest.nbytes
         cuda.ctx_set_current(self.backend.context)
-        # Ensure all compute kernels have finished before copying
-        self.backend.compute_queue.synchronize()
-        cuda.memcpy_dtoh_async(dest, buf, nbytes, self.backend.copy_queue.stream)
-        self.backend.copy_queue.synchronize()
+        cuda.memcpy_dtoh_async(dest, buf, dest.nbytes, self.backend.stream)
+        cuda.stream_synchronize(self.backend.stream)
 
     def _offset(self, buf: CUDAPointer, size: int, offset: int) -> cuda.CUdeviceptr:
         assert cuda.is_deviceptr(buf), "CUDAAllocator._offset expects a CUdeviceptr"
         return cuda.deviceptr_offset(buf, offset)
 
     def transfer(self, dest: CUDAPointer, src: CUDAPointer, size: int, src_dev, dest_dev) -> None:
-        # Wait for both devices' compute before copy (HCQ _transfer pattern)
-        cuda.ctx_set_current(src_dev.context)
-        src_dev.compute_queue.signal(src_dev._compute_signal)
-        cuda.ctx_set_current(dest_dev.context)
-        dest_dev.compute_queue.signal(dest_dev._compute_signal)
+        if src_dev is dest_dev:
+            cuda.ctx_set_current(src_dev.context)
+            return cuda.memcpy_dtod_async(dest, src, size, src_dev.stream)
 
-        # D2D copy after both fences
-        cuda.ctx_set_current(src_dev.context)
-        src_dev.copy_queue.wait(src_dev._compute_signal)
-        src_dev.copy_queue.wait(dest_dev._compute_signal)
-        src_dev.copy_queue.copy_dtod(dest, src, size)
-        src_dev.copy_queue.signal(src_dev._copy_signal)
-
-        # Both devices wait for the copy before reusing its source or destination.
-        src_dev.compute_queue.wait(src_dev._copy_signal)
-        if src_dev is not dest_dev:
-            cuda.ctx_set_current(dest_dev.context)
-            dest_dev.compute_queue.wait(src_dev._copy_signal)
+        # Finish prior uses of the destination before overwriting it on the source stream.
+        src_dev.wait_for(dest_dev)
+        cuda.memcpy_dtod_async(dest, src, size, src_dev.stream)
+        dest_dev.wait_for(src_dev)
 
 
 __all__ = ["CUDAAllocator"]
