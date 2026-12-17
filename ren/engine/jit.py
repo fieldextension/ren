@@ -1,4 +1,3 @@
-import atexit
 import weakref
 from collections.abc import Callable, Generator, Hashable
 from contextlib import contextmanager
@@ -13,11 +12,10 @@ from ren.tree import Spec
 from ren.allocator import BufferSpec
 from ren.backend import GraphRunner
 from ren.buffer import Buffer
-from ren.context import DEBUG, GRAPH
 from ren.device import Device
 from ren.dtype import DType
 from ren.engine.codegen import lower_calls
-from ren.engine.realize import bind_alloc, bind_extern, capturing, compile_lowered, compile_programs, link_linear, run_linear
+from ren.engine.realize import bind_alloc, bind_extern, capturing, compile_lowered, compile_programs, link_linear, make_graph, run_linear
 from ren.engine.schedule import schedule
 from ren.ir import Node, Op
 from ren.ir.call import get_output_slots
@@ -207,27 +205,12 @@ class CapturedPlan:
     fixed_writes: set[Buffer] = field(init=False)
     frozen_scalars: tuple = ()
     owner: object | None = None  # Keeps resources referenced by the specialization key alive.
-    runner: GraphRunner | None = field(init=False, default=None)
+    runner: GraphRunner | None = field(init=False)
 
     def __post_init__(self, bindings: list[Buffer]) -> None:
         """Track fixed storage written on replay and build the single-device runner when available."""
         self.fixed_writes = {buf.base for buf in _bound_outputs(self.linear)}
-        if self.linear.src and GRAPH:
-            devices = {call.device for call in self.linear.src}
-            if len(devices) != 1:
-                if DEBUG >= 1:
-                    print(f"graph runner: rejected, multi-device {devices}")
-            elif (graph := Device[next(iter(devices))].graph) is not None:
-                try:
-                    self.runner = graph(self.linear, bindings)
-                except (ValueError, RuntimeError) as exc:
-                    if DEBUG >= 1:
-                        print(f"graph runner: rejected, {exc}")
-        if self.runner is not None:
-            if DEBUG >= 1:
-                copies = sum(call.body.op is Op.COPY for call in self.linear.src)
-                print(f"graph runner: created with {len(self.linear.src)} calls ({copies} copies)")
-            _CAPTURED_PLANS.add(self)
+        self.runner = make_graph(self.linear, bindings)
 
     def replay(self, bindings: list[Buffer]) -> Any:
         """Resolve replay inputs and re-run this captured plan."""
@@ -247,14 +230,9 @@ class CapturedPlan:
             return self.output_plan.build(output_bufs)
 
     def close(self) -> None:
-        _CAPTURED_PLANS.discard(self)
         if self.runner is not None:
             self.runner.close()
             self.runner = None
-
-
-_CAPTURED_PLANS: weakref.WeakSet[CapturedPlan] = weakref.WeakSet()
-atexit.register(lambda: [plan.close() for plan in list(_CAPTURED_PLANS)])
 
 
 class _Jitted[**P, R](Protocol):

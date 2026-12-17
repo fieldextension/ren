@@ -8,9 +8,10 @@ import pytest
 
 
 @pytest.mark.requires_cuda
-def test_module_scope_jit_exits_cleanly_with_cuda_graphs():
+@pytest.mark.parametrize("dst", ["cuda:0", pytest.param("cuda:1", marks=pytest.mark.requires_multi_gpu)])
+def test_module_scope_jit_exits_cleanly_with_cuda_graphs(dst):
     script = textwrap.dedent(
-        """
+        f"""
         import faulthandler
 
         faulthandler.enable()
@@ -24,12 +25,12 @@ def test_module_scope_jit_exits_cleanly_with_cuda_graphs():
 
         @ren.jit
         def add_one(a: Poly) -> Poly:
-            return a + 1
+            return a.to({dst!r}) + 1
 
 
         def main() -> None:
             ring = mixed_prime_ring(1 << 16)
-            a = Poly([0] * ring.n, ring)
+            a = Poly([0] * ring.n, ring, device="cuda:0").realize()
             b = add_one(a)
             print("realized", type(b.realize()).__name__)
             runner = next(iter(add_one._plans.values())).runner
