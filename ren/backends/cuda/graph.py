@@ -1,8 +1,7 @@
-import bisect
 import ctypes
 import traceback
 import warnings
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -12,9 +11,10 @@ from ren.context import DEBUG
 from ren.device import Device
 from ren.engine.realize import call_args, copy_buffers, resolve_buffer, run_call
 from ren.ir import Node, Op
-from ren.ir.call import buffer_bindings, get_output_slots, program_bindings
+from ren.ir.call import buffer_bindings, program_bindings
 
 from . import api as cuda
+from .deps import compute_deps
 from .queue import Signal
 
 if TYPE_CHECKING:
@@ -27,115 +27,6 @@ def _safe_destroy(handle: Any, destroy_fn: Any) -> None:
             destroy_fn(handle)
         except Exception:
             pass
-
-
-class _IntervalPartition:
-    """Disjoint byte-intervals over a single buffer base, kept sorted by start.
-
-    Each interval carries a list of unit indices (the writer, or the readers
-    since the last write). Overlap queries, region clears, and inserts touch
-    only the intervals that actually overlap the accessed range (located by
-    bisection) instead of rescanning every interval recorded for the base.
-    """
-
-    __slots__ = ("starts", "ends", "ids")
-
-    def __init__(self) -> None:
-        self.starts: list[int] = []
-        self.ends: list[int] = []
-        self.ids: list[list[int]] = []
-
-    def _split_at(self, x: int) -> None:
-        """Ensure an interval boundary exists at offset ``x`` (splitting if inside one)."""
-        i = bisect.bisect_right(self.starts, x) - 1
-        if i >= 0 and self.starts[i] < x < self.ends[i]:
-            end = self.ends[i]
-            self.ends[i] = x
-            self.starts.insert(i + 1, x)
-            self.ends.insert(i + 1, end)
-            self.ids.insert(i + 1, list(self.ids[i]))
-
-    def overlapping(self, start: int, end: int) -> Iterator[int]:
-        """Yield call indices from intervals overlapping ``[start, end)``."""
-        # Disjoint + sorted by start => ends ascending; the first interval with
-        # end > start is the leftmost that can overlap.
-        i = bisect.bisect_right(self.ends, start)
-        while i < len(self.starts) and self.starts[i] < end:
-            yield from self.ids[i]
-            i += 1
-
-    def clear(self, start: int, end: int) -> None:
-        """Drop the ``[start, end)`` region, trimming intervals that straddle it."""
-        self._split_at(start)
-        self._split_at(end)
-        lo = bisect.bisect_left(self.starts, start)
-        hi = bisect.bisect_left(self.starts, end)
-        if hi > lo:
-            del self.starts[lo:hi]
-            del self.ends[lo:hi]
-            del self.ids[lo:hi]
-
-    def assign(self, start: int, end: int, idx: int) -> None:
-        """Make ``idx`` the sole owner of ``[start, end)`` (write hazard update)."""
-        self.clear(start, end)
-        i = bisect.bisect_left(self.starts, start)
-        self.starts.insert(i, start)
-        self.ends.insert(i, end)
-        self.ids.insert(i, [idx])
-
-    def add(self, start: int, end: int, idx: int) -> None:
-        """Record ``idx`` as reading every offset in ``[start, end)``, filling gaps."""
-        self._split_at(start)
-        self._split_at(end)
-        i = bisect.bisect_left(self.starts, start)
-        cur = start
-        while cur < end:
-            if i < len(self.starts) and self.starts[i] < end:
-                seg_start = self.starts[i]
-                if seg_start > cur:
-                    self.starts.insert(i, cur)
-                    self.ends.insert(i, seg_start)
-                    self.ids.insert(i, [idx])
-                    i += 1
-                self.ids[i].append(idx)
-                cur = self.ends[i]
-                i += 1
-            else:
-                self.starts.insert(i, cur)
-                self.ends.insert(i, end)
-                self.ids.insert(i, [idx])
-                cur = end
-                i += 1
-
-
-def _compute_deps(calls: Sequence[Node], buffers: dict[Node, Buffer]) -> list[list[int]]:
-    """Return the earlier calls each call depends on, in execution order.
-
-    Track reads and writes by byte range within each base buffer. A write waits
-    for overlapping reads and writes. A read waits for overlapping writes.
-    """
-    # A read can only conflict with a write to the same base, possibly through a different view.
-    written_bases = {buffers[call.inputs[slot]].base for call in calls for slot in get_output_slots(call.body)}
-    ranges = {src: (buf.base, buf.offset, buf.offset + buf.nbytes) for src, buf in buffers.items() if buf.base in written_bases}
-    writers: dict[Buffer, _IntervalPartition] = defaultdict(_IntervalPartition)
-    readers: dict[Buffer, _IntervalPartition] = defaultdict(_IntervalPartition)
-    deps: list[list[int]] = []
-    for idx, call in enumerate(calls):
-        accesses = {slot: ranges[src] for slot, src in buffer_bindings(call) if src in ranges}
-        outs = get_output_slots(call.body)
-        written = (accesses[slot] for slot in outs)
-        cur_deps = {dep for base, start, end in accesses.values() for dep in writers[base].overlapping(start, end)}
-        cur_deps.update(dep for base, start, end in written for dep in readers[base].overlapping(start, end))
-
-        for slot, (base, start, end) in accesses.items():
-            if slot in outs:
-                writers[base].assign(start, end, idx)
-                readers[base].clear(start, end)
-            else:
-                readers[base].add(start, end, idx)
-        deps.append(sorted(cur_deps))
-
-    return deps
 
 
 def _queue_id(call: Node) -> int:
@@ -184,7 +75,7 @@ class _KernelNodeState:
     params: Any
     param_array: Any  # prevent GC of pointer chain that kernelParams references
     args: list[Any]  # Keep the cells referenced by the kernel parameters alive.
-    dynamic_args: list[tuple[int, int]]
+    dynamic_args: list[tuple[int, int, int]]  # argument index, slot, byte offset
 
 
 @dataclass(slots=True)
@@ -193,8 +84,8 @@ class _CopyNodeState:
     params: Any
     staging: Any | None
     memcpy_ctx: Any | None
-    dst_idx: int | None
-    src_idx: int | None
+    dst: tuple[int, int] | None
+    src: tuple[int, int] | None
 
 
 class CUDAQueueGraphRunner:
@@ -213,11 +104,11 @@ class CUDAQueueGraphRunner:
         buffers = {src: resolve_buffer(src, bindings).ensure_allocated() for src in inputs}
 
         self.calls = calls
-        deps = _compute_deps(calls, buffers)
+        deps = compute_deps(calls, buffers)
         self._owned_signals: list[Signal] = []
         self._kernel_nodes: list[_KernelNodeState] = []
         self._copy_nodes: list[_CopyNodeState] = []
-        self._binding_indices: dict[Node, int] = {}
+        self._params: dict[int, Node] = {}
         self._copy_signals: dict[CUDABackend, Signal] = {}
         self._staging_bufs: list[Any] = []
         self._staging_event: Signal | None = None
@@ -236,13 +127,14 @@ class CUDAQueueGraphRunner:
                 self._exit_signal = Signal()
                 self._owned_signals.extend([self._entry_signal, self._exit_signal])
 
-        self._device_bindings = tuple(idx for node, idx in self._binding_indices.items() if node.device.startswith("cuda:"))
         self.backend._graphs.add(self)
 
-    def _binding_index(self, binding: Node) -> int | None:
-        if binding.storage_base.op is not Op.PARAM:
+    def _binding(self, operand: Node) -> tuple[int, int] | None:
+        base, offset = operand.buffer_view
+        if base.op is not Op.PARAM:
             return None
-        return self._binding_indices.setdefault(binding, len(self._binding_indices))
+        self._params[base.arg.slot] = base
+        return base.arg.slot, offset
 
     def _add_kernel_node(self, dep_nodes: list[Any], call: Node, buffers: dict[Node, Buffer]) -> Any:
         program = self.backend.make_kernel(call.body)
@@ -251,9 +143,9 @@ class CUDAQueueGraphRunner:
         params, param_array = cuda.make_kernel_node_params(program.func, program.grid, program.block, args, program.shared_mem)
         node = cuda.graph_add_kernel_node(self._graph, dep_nodes, params)
         dynamic_args = [
-            (arg_pos, binding_idx)
+            (arg_pos, *location)
             for arg_pos, (param, binding) in enumerate(program_bindings(call))
-            if not param.is_scalar_param and (binding_idx := self._binding_index(binding)) is not None
+            if not param.is_scalar_param and (location := self._binding(binding)) is not None
         ]
         # CUDA copies arguments when adding the node; retain only state needed for replay updates.
         if dynamic_args:
@@ -261,8 +153,7 @@ class CUDAQueueGraphRunner:
         return node
 
     def _add_copy_node(self, dep_nodes: list[Any], src_copies: dict[CUDABackend, list[Any]], call: Node, dst: Buffer, src: Buffer) -> Any:
-        dst_binding, src_binding = call.src[1:3]
-        dst_idx, src_idx = self._binding_index(dst_binding), self._binding_index(src_binding)
+        dst_binding, src_binding = map(self._binding, call.inputs)
 
         staging = None
         src_dev = Device[src.device] if Device.is_cuda(src.device) else self.backend
@@ -278,9 +169,9 @@ class CUDAQueueGraphRunner:
         node = cuda.graph_add_memcpy_node(self._graph, dep_nodes, params, ctx=memcpy_ctx)
         if src_dev is not self.backend:
             src_copies.setdefault(src_dev, []).append(node)
-        if dst_idx is not None or src_idx is not None:
+        if dst_binding is not None or src_binding is not None:
             self._copy_nodes.append(
-                _CopyNodeState(node=node, params=params, staging=staging, memcpy_ctx=memcpy_ctx, dst_idx=dst_idx, src_idx=src_idx)
+                _CopyNodeState(node=node, params=params, staging=staging, memcpy_ctx=memcpy_ctx, dst=dst_binding, src=src_binding)
             )
         return node
 
@@ -293,27 +184,30 @@ class CUDAQueueGraphRunner:
         self._staging_bufs.clear()
         self._kernel_nodes.clear()
         self._copy_nodes.clear()
-        self._binding_indices.clear()
+        self._params.clear()
         self._copy_signals.clear()
 
     def _update_kernel_node(self, state: _KernelNodeState, addresses: dict[int, int]) -> None:
         changed = False
-        for arg_pos, binding_idx in state.dynamic_args:
-            addr = addresses[binding_idx]
+        for arg_pos, slot, offset in state.dynamic_args:
+            addr = addresses[slot] + offset
             if state.args[arg_pos].value != addr:
                 state.args[arg_pos].value = addr
                 changed = True
         if changed:
             cuda.graph_exec_kernel_node_set_params(self._graph_exec, state.node, state.params)
 
-    def _update_copy_node(self, state: _CopyNodeState, buffers: list[Buffer], addresses: dict[int, int]) -> None:
-        if state.staging is not None:
-            if state.src_idx is not None:
-                _copy_to_host_ptr(int(state.staging), buffers[state.src_idx].as_buffer())
-        elif state.src_idx is not None:
-            state.params.srcDevice = addresses[state.src_idx]
-        if state.dst_idx is not None:
-            state.params.dstDevice = addresses[state.dst_idx]
+    def _update_copy_node(self, state: _CopyNodeState, buffers: dict[int, Buffer], addresses: dict[int, int]) -> None:
+        if state.src is not None:
+            slot, offset = state.src
+            if state.staging is not None:
+                data = buffers[slot].as_buffer()
+                _copy_to_host_ptr(int(state.staging), data[offset : offset + state.params.WidthInBytes])
+            else:
+                state.params.srcDevice = addresses[slot] + offset
+        if state.dst is not None:
+            slot, offset = state.dst
+            state.params.dstDevice = addresses[slot] + offset
         cuda.graph_exec_memcpy_node_set_params(self._graph_exec, state.node, state.params, ctx=state.memcpy_ctx)
 
     def _try_build_graph(self, buffers: dict[Node, Buffer], deps: list[list[int]]) -> None:
@@ -340,7 +234,7 @@ class CUDAQueueGraphRunner:
                 cuda.graph_add_event_record_node(self._graph, copy_nodes, sig._event)
             self._graph_exec = cuda.graph_instantiate(self._graph, self.backend.compute_queue.stream)
             # Only dynamic H2D staging writes can race with an in-flight launch's DMA read.
-            if any(s.staging is not None and s.src_idx is not None for s in self._copy_nodes):
+            if any(s.staging is not None and s.src is not None for s in self._copy_nodes):
                 self._staging_event = Signal()
                 self._owned_signals.append(self._staging_event)
                 self._staging_event.record(self.backend.compute_queue.stream)
@@ -399,8 +293,8 @@ class CUDAQueueGraphRunner:
         if self._staging_event is not None:
             self._staging_event.synchronize()
 
-        buffers = [resolve_buffer(node, bindings).ensure_allocated() for node in self._binding_indices]
-        addresses = {idx: int(buffers[idx]._buf) for idx in self._device_bindings}
+        buffers = {slot: resolve_buffer(param, bindings).ensure_allocated() for slot, param in self._params.items()}
+        addresses = {slot: int(buf._buf) for slot, buf in buffers.items() if Device.is_cuda(buf.device)}
 
         for src_dev in self._copy_signals:
             cuda.ctx_set_current(src_dev.context)

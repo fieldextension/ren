@@ -16,7 +16,8 @@ from ren.backends.cuda import graph as cuda_graph
 from ren.backends.cuda.backend import CUDABackend
 from ren.backends.cuda.queue import Signal
 from ren.device import Device
-from ren.backends.cuda.graph import CUDAQueueGraphRunner, _compute_deps
+from ren.backends.cuda.deps import compute_deps
+from ren.backends.cuda.graph import CUDAQueueGraphRunner
 from ren.buffer import Buffer
 from ren.context import Context
 from ren.dtype import dtypes
@@ -39,7 +40,7 @@ def _call(op: Op, bufs: list[Buffer], writes: tuple[int, ...] = (0,)) -> Node:
 
 
 def _deps(calls: Sequence[Node]) -> list[list[int]]:
-    return _compute_deps(calls, {src: src.buffer for call in calls for src in call.inputs})
+    return compute_deps(calls, {src: src.buffer for call in calls for src in call.inputs})
 
 
 def test_compute_deps_tracks_every_output():
@@ -559,8 +560,8 @@ def test_graph_runner_rebinds_copy_views(source_device, cuda_device, monkeypatch
     source = Node.param(0, Node.new_buffer(source_device, 16, dtypes.uint8))
     destination = Node.param(1, Node.new_buffer(cuda_device.device, 12, dtypes.uint8))
 
-    inner = source.view(12, 2)
-    left, right = inner.view(4, 1), inner.view(4, 5)
+    inner = source.view(6, 2, dtypes.int16)
+    left, right = inner.view(4, 1, dtypes.uint8), inner.view(4, 3, dtypes.uint8)
     calls = tuple(
         Node(Op.CALL, src=(Node.param(1, src).copy_to_device(cuda_device.device), destination.view(4, offset), src))
         for offset, src in ((0, left), (4, left), (8, right))
@@ -584,8 +585,8 @@ def test_graph_runner_rebinds_copy_views(source_device, cuda_device, monkeypatch
             resolved.clear()
             runner([storage.view(16, offset), output])
             cuda_device.synchronize()
-            assert resolved and len(resolved) == len(set(resolved))
-            start = seed + offset + 3
+            assert set(resolved) == {source, destination} and len(resolved) == 2
+            start = seed + offset + 4
             outputs.append((output, list(range(start, start + 4)) * 2 + list(range(start + 4, start + 8))))
 
         with pytest.raises(ValueError, match="does not match its parameter"):
