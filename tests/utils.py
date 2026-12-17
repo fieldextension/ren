@@ -167,7 +167,7 @@ def render_cuda(body: Node) -> str:
     return to_program(body, CUDARenderer()).src[1].arg
 
 
-def eval_scalar(build: Callable[..., Node], columns: Sequence[Sequence[int]], dtype: DType) -> list[int]:
+def eval_scalar(build: Callable[..., Node], columns: Sequence[Sequence[int]], dtype: DType, *, ring: RingSpec | None = None) -> list[int]:
     """Evaluate a scalar graph elementwise over input columns on the default device.
 
     uint128 intermediates are decomposed only when the backend requires it.
@@ -177,11 +177,10 @@ def eval_scalar(build: Callable[..., Node], columns: Sequence[Sequence[int]], dt
     from ren.device import Device
 
     count = len(columns[0])
-    gidx = Node(Op.GIDX, dtypes.index)
+    gidx = Node.gidx(count)
     value = build(*(Node(Op.PARAM, dtype, arg=ParamArg(i + 1, count, Device.DEFAULT)).index(gidx).load() for i in range(len(columns))))
     out_dtype = value.dtype
     store = Node(Op.PARAM, out_dtype, arg=ParamArg(0, count, Device.DEFAULT)).index(gidx).store(value)
-    ring = mixed_prime_ring(count, out_dtype)[:1]
     ast = Node(Op.SINK, dtypes.void, (store,), KernelInfo(Device.DEFAULT, ring))
 
     def buffer(dt: DType, data: Sequence[int] | None = None) -> Buffer:

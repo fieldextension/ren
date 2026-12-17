@@ -41,7 +41,7 @@ def test_memory_planner_reuses_ranges_and_sizes_arena_at_peak():
 
 def test_memory_planning_preserves_after_ast():
     ring = large_prime_ring(128, dtypes.uint32)[:1]
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(ring.storage_size)
     slots = [Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "python")) for i in range(2)]
     value = slots[1].index(idx).load()
     ast = Node(Op.SINK, src=(slots[0].index(idx).store(value.after(value)),), arg=KernelInfo("python", ring, Domain.NTT))

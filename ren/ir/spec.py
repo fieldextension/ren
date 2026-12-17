@@ -7,7 +7,7 @@ from ren.dtype import dtypes
 from ren.engine.pattern import RuleSet, pat, rules
 from ren.ir.node import AddrSpace, KernelInfo, Node, ParamArg, ProgramInfo, ToRingArg, ToRnsArg, python_alu
 from ren.ir.op import GroupOp, Op
-from ren.ir.call import get_output_slots, linearize, loop_ranges, store_target
+from ren.ir.call import get_output_slots, iteration_size, linearize, loop_ranges, store_target
 from ren.polydist import PolyDist
 from ren.ring import RingSpec
 
@@ -25,26 +25,28 @@ scheduled_call = rules([
 ])
 
 
-_indexed_output = pat(Op.PARAM).index(pat(dtype=dtypes.index))
 # AFTER orders the accesses to a register without changing what it names.
 _register = pat(Op.BUFFER).unwrap(Op.AFTER)
 
 
 _storage = rules([
     (pat.n(Op.STORE, (pat.target, pat.value)), lambda n, target, value: None if n.dtype is target.dtype is value.dtype else False),
-    (pat.n(Op.SINK, pat({Op.STORE, Op.END})), lambda n: isinstance(n.arg, KernelInfo) and n.arg.ring is not None and bool(n.src)),
+    (pat.n(Op.SINK, pat({Op.STORE, Op.END})), lambda n: isinstance(n.arg, KernelInfo) and bool(n.src)),
     (
         pat.n(Op.PARAM, (), dtype=dtypes.uints),
         lambda n: n.arg.addrspace is AddrSpace.GLOBAL if isinstance(n.arg, ParamArg) and n.arg.size is not None else None,
     ),
-    (pat.n(Op.DEVICE, (), dtype=dtypes.void), lambda n: isinstance(n.arg, str)),
-    (pat.n(Op.GIDX, (), dtype=dtypes.index), lambda n: n.arg in (None, 0)),
-    (pat.n(Op.INDEX, (pat.buf({Op.PARAM, Op.CONST_ARRAY}), pat(dtype=dtypes.index))), lambda n, buf: n.dtype is buf.dtype),
 ])
 
 _scalar = pat(GroupOp.Elementwise | {Op.GIDX, Op.LOAD, Op.CONST, Op.AFTER, Op.RANGE})
 scalar = _storage + rules([
-    (_indexed_output.store(_scalar), lambda: True),
+    (pat.n(Op.CONST, (), dtype=dtypes.weakint), lambda n: isinstance(n.arg, int)),
+    (
+        pat.n(Op.GIDX, (pat.size(dtype=dtypes.index),), dtype=dtypes.index),
+        lambda n, size: n.arg is None and size.const_val is not None and size.const_val > 0,
+    ),
+    (pat.n(Op.INDEX, (pat.buf({Op.PARAM, Op.CONST_ARRAY}), pat(dtype=dtypes.index))), lambda n, buf: n.dtype is buf.dtype),
+    (pat(Op.PARAM).index(pat(dtype=dtypes.index)).store(_scalar), lambda: True),
     # Registers hold one word type; wider values stay temporaries of a single iteration.
     (pat.n(Op.BUFFER, (), dtype=dtypes.uints), lambda n: isinstance(n.arg, ParamArg) and n.arg.addrspace is AddrSpace.REG and n.arg.buffer is None),
     (pat.n(Op.INDEX, (_register, pat(dtype=dtypes.index))), lambda n: n.dtype is n.src[0].dtype),
@@ -63,7 +65,6 @@ scalar = _storage + rules([
         pat.n(Op.CONST_ARRAY, (), dtype=(dtypes.uint32, dtypes.uint64)),
         lambda n: isinstance(n.arg, tuple) and bool(n.arg) and all(isinstance(v, int) and 0 <= v < 1 << (n.dtype.itemsize * 8) for v in n.arg),
     ),
-    (pat.n(Op.CONST, (), dtype=dtypes.weakint), lambda n: isinstance(n.arg, int)),
     (pat(Op.CAST, (_scalar,), dtype=(*dtypes.uints, dtypes.uint128, dtypes.index, dtypes.bool)), lambda: True),
     (pat.n(Op.LOAD, (pat.ptr(Op.INDEX),)), lambda n, ptr: n.dtype is ptr.dtype),
     (pat.n(Op.AFTER, _scalar), lambda n: len(n.src) >= 2 and n.dtype is n.src[0].dtype),
@@ -80,7 +81,6 @@ scalar = _storage + rules([
 specialized_ops = frozenset({Op.NTT, Op.INTT, Op.RESCALE, Op.TO_RING, Op.TO_RNS, Op.FROM_RNS, Op.RANDOM})
 specialized = _storage + rules([
     (pat(Op.PARAM).store(pat(specialized_ops)), lambda: True),
-    (_indexed_output.store(pat(specialized_ops)), lambda: True),
     (pat.n({Op.NTT, Op.INTT}, (pat.x(Op.PARAM),)), lambda n, x: n.arg is None and n.dtype is x.dtype),
     (pat.n(Op.RESCALE, (pat.x(Op.PARAM),)), lambda n, x: isinstance(n.arg, RingSpec) and n.dtype is x.dtype is n.arg.dtype),
     (pat.n(Op.TO_RING, (pat.x(Op.PARAM),)), lambda n, x: isinstance(n.arg, ToRingArg) and n.dtype is x.dtype is n.arg.ring.dtype),
@@ -147,18 +147,17 @@ def _iterations(loops: Sequence[Node], env: dict[Node, int]) -> Iterator[dict[No
         yield from _iterations(loops[1:], env)
 
 
-def _validate_structure(kernel: Node, nodes: Sequence[Node]) -> None:
+def _validate_structure(nodes: Sequence[Node], extent: int) -> None:
     """Check loops, registers, and the planes written to shared or looped outputs."""
-    looped = any(n.op is Op.RANGE for n in nodes)
-    position = {node: i for i, node in enumerate(linearize(kernel))} if looped else {}
-    ranges = loop_ranges(nodes) if looped else {}
+    loops = [n for n in nodes if n.op is Op.RANGE]
+    position = {node: i for i, node in enumerate(linearize(nodes[-1]))} if loops else {}
+    ranges = loop_ranges(nodes) if loops else {}
 
     def values(expr: Node, user: Node | None = None) -> list[int]:
         """Each value the expression takes over the iterations of the loops its user runs in."""
         loops = sorted(ranges.get(expr if user is None else user, ()), key=position.__getitem__)
         return [_evaluate(expr, env) for env in _iterations(loops, {})]
 
-    loops = [n for n in nodes if n.op is Op.RANGE]
     registers = [n for n in nodes if n.op is Op.BUFFER]
     if len({loop.arg for loop in loops}) != len(loops) or len({reg.arg.slot for reg in registers}) != len(registers):
         raise ValueError("kernel requires one RANGE per loop id and one BUFFER per register slot")
@@ -189,7 +188,6 @@ def _validate_structure(kernel: Node, nodes: Sequence[Node]) -> None:
                 raise ValueError("register accesses around a STORE must be ordered by dependencies")
 
     # A STORE writes one GIDX plane per iteration. Planes written to one parameter must not overlap.
-    extent = kernel.arg.ring.storage_size
     planes: defaultdict[Node, list[int]] = defaultdict(list)
     checked: set[Node] = set()
     for store in nodes:
@@ -220,10 +218,13 @@ def validate_kernel(nodes: Sequence[Node]) -> None:
     slots = [n.arg.slot for n in nodes if n.op is Op.PARAM]
     if len(set(slots)) != len(slots):
         raise ValueError("kernel requires one PARAM definition per slot")
-    structured = any(n.op in {Op.RANGE, Op.END, Op.BUFFER} for n in nodes)
+    ops = {n.op for n in nodes}
+    structured = not ops.isdisjoint({Op.RANGE, Op.END, Op.BUFFER})
     if not structured and set(kernel.stores) != set(kernel.src):
         raise ValueError("kernel must contain only top-level STOREs")
 
+    if kernel.arg.ring is None and (is_specialized or Op.MOD_REDUCE in ops):
+        raise ValueError("polynomial kernels require a ring")
     if is_specialized:
         (store,) = kernel.src
         if (value := store.src[1]).op is Op.TO_RING:
@@ -235,13 +236,16 @@ def validate_kernel(nodes: Sequence[Node]) -> None:
                 raise ValueError(f"ring dtype mismatch: {src.dtype} != {dst.dtype}")
             if value.src[0].arg.size != src.storage_size:
                 raise ValueError("TO_RING input size must match the source ring")
-            if store_target(store).arg.size != dst.storage_size:
+            if store.src[0].arg.size != dst.storage_size:
                 raise ValueError("TO_RING output size must match the destination ring")
         return
 
+    extent = iteration_size(nodes)
+    if Op.MOD_REDUCE in ops and extent != kernel.arg.ring.storage_size:
+        raise ValueError("GIDX size must match the ring's storage size for modular arithmetic")
     outputs = set(get_output_slots(kernel))
     if structured or len(outputs) != len(kernel.src):
-        _validate_structure(kernel, nodes)
+        _validate_structure(nodes, extent)
     definitions = {s for n in nodes if n.op is Op.AFTER for s in n.src[1:]}
     for node in nodes:
         if node.op is Op.LOAD:

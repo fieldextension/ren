@@ -24,7 +24,7 @@ def test_python_kernel_releases_input_storage(readonly):
     ring = RingSpec(n=8, moduli=(17,))
     prototype = Node.new_buffer("python", ring.storage_size, ring.dtype)
     target, operand = (Node.param(i, prototype) for i in range(2))
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(ring.storage_size)
     value = operand.index(idx).load()
     body = Node.sink(target.index(idx).store(value + value)).replace(arg=KernelInfo("python", ring))
     program = to_program(body, PythonRenderer())
@@ -50,7 +50,7 @@ def test_python_kernel_bounds_temporary_memory():
     ring = RingSpec(n=4096, moduli=(65537,), dtype=dtypes.uint64)
     prototype = Node.new_buffer("python", ring.storage_size, ring.dtype)
     target, operand = (Node.param(i, prototype) for i in range(2))
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(ring.storage_size)
     value = operand.index(idx).load()
     for _ in range(32):
         value = value + value
@@ -77,7 +77,7 @@ def test_python_kernel_preserves_modular_and_word_arithmetic(dtype):
     ring = large_prime_ring(4, dtype)[:2]
     prototype = Node.new_buffer("python", ring.storage_size, dtype)
     target, left, right = (Node.param(i, prototype) for i in range(3))
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(ring.storage_size)
     product = left.index(idx).load() * right.index(idx).load()
     constant = -(1 << 130) + 7
     encoded = Node(Op.MOD_REDUCE, dtype, src=(Node.const(constant),))

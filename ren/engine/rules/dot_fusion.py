@@ -38,7 +38,7 @@ _operands = rules([
 def dot_steps(value: Node) -> list[Node] | None:
     """Visit shared expressions once in dependency order, preserving prefixes and reductions."""
     steps = []
-    for n in value.toposort(gate=lambda n: n.op not in {Op.INDEX, Op.DEVICE}):
+    for n in value.toposort(gate=lambda n: n.op is not Op.INDEX):
         if (operands := _operands.match(n)) is None:
             return None
         if operands:

@@ -40,7 +40,7 @@ class Op(IntEnum):
     # -- Kernel IR: indexing + memory ops in lowered kernels --
     PARAM = auto()  # Positional storage or by-value scalar parameter in a call body
     CONST_ARRAY = auto()  # Immutable typed values addressed by INDEX/LOAD
-    GIDX = auto()  # Global thread index (arg=dim: 0=X, 1=Y; None for 1D)
+    GIDX = auto()  # Global work item index, src=(size,)
     INDEX = auto()  # Pointer arithmetic: INDEX(slot, idx_expr) computes address
     LOAD = auto()  # Dereference: LOAD(INDEX(...)) reads from buffer
     STORE = auto()  # Write: STORE(INDEX(target, idx), value) writes value to buffer

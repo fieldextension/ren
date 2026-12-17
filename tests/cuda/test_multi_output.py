@@ -24,11 +24,11 @@ from tests.utils import render_cuda, large_prime_ring, run_kernel
 
 @pytest.mark.parametrize(
     "case, invalid_op",
-    [("mixed_operands", Op.ADD), ("pointer_operand", Op.ADD), ("load_arity", Op.LOAD), ("wrong_axis", Op.GIDX), ("after_param", Op.AFTER)],
+    [("mixed_operands", Op.ADD), ("pointer_operand", Op.ADD), ("load_arity", Op.LOAD), ("empty_extent", Op.GIDX), ("after_param", Op.AFTER)],
 )
 def test_generated_kernel_rejects_invalid_scalar_ir(case, invalid_op):
     ring = large_prime_ring(128, dtypes.uint32)[:1]
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(ring.storage_size)
     dst, src = (Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "cuda:0")) for i in range(2))
     value = src.index(idx).load()
     if case == "mixed_operands":
@@ -39,8 +39,8 @@ def test_generated_kernel_rejects_invalid_scalar_ir(case, invalid_op):
         value = value.replace(src=(*value.src, idx))
     elif case == "after_param":
         value = value.after(src)
-    else:
-        value = value.substitute({idx: idx.replace(arg=1)})
+    elif case == "empty_extent":
+        value = value.substitute({idx: Node.gidx(0)})
     ast = Node(Op.SINK, src=(dst.index(idx).store(value),), arg=KernelInfo("cuda:0", ring, Domain.NTT))
     with pytest.raises(ValueError, match=rf"Invalid IR node: Op\.{invalid_op.name}\b"):
         lower_kernel(ast, CUDARenderer.supported_dtypes)
@@ -73,14 +73,14 @@ def cuda_backend(monkeypatch):
         ("index_operand", "Invalid IR node: Op.MUL"),
         ("wrong_dtype", "Invalid IR node: Op.INDEX"),
         ("wrong_value_dtype", "Invalid IR node: Op.MOD_REDUCE"),
-        ("wrong_axis", "Invalid IR node: Op.GIDX"),
+        ("wrong_extent", "ring's storage size"),
         ("wrong_ring", "Invalid IR node: Op.MOD_REDUCE"),
         ("hidden_store", "Invalid IR node: Op.STORE"),
     ],
 )
 def test_cuda_kernel_rejects_unsupported_outputs_before_compilation(case, error, monkeypatch):
     ring = large_prime_ring(128, dtypes.uint32)[:3]
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(ring.storage_size)
     slots = [Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "cuda:0")) for i in range(6)]
     a, b, c, d = [s.index(idx).load() for s in slots[1:5]]
     dot = ((a * b).mod_reduce(None) + (c * d).mod_reduce(None)).mod_reduce(None)
@@ -102,14 +102,14 @@ def test_cuda_kernel_rejects_unsupported_outputs_before_compilation(case, error,
         stores[1] = stores[1].substitute({slots[5]: Node(Op.PARAM, dtypes.uint64, arg=ParamArg(5, ring.storage_size, "cuda:0"))})
     elif case == "wrong_value_dtype":
         stores[1] = slots[5].index(idx).store(dot.replace(dtype=dtypes.bool))
-    elif case == "wrong_axis":
-        stores[1] = stores[1].substitute({idx: Node(Op.GIDX, dtypes.index, arg=1)})
+    elif case == "wrong_extent":
+        stores = [s.substitute({idx: Node.gidx(ring.n)}) for s in stores]
     elif case == "wrong_ring":
         stores[1] = slots[5].index(idx).store(dot.replace(arg=ring[:2]))
     elif case == "hidden_store":
         stores = [slots[0].index(idx).store(stores[1])]
     ast = Node(Op.SINK, src=tuple(stores), arg=info)
-    backend = Mock(renderer=CUDARenderer())
+    backend = Mock(renderer=CUDARenderer(), call_lowering=None)
     monkeypatch.setitem(Device._backends, "cuda:0", backend)
 
     with pytest.raises(ValueError, match=re.escape(error)):
@@ -118,10 +118,9 @@ def test_cuda_kernel_rejects_unsupported_outputs_before_compilation(case, error,
 
 
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
-@pytest.mark.parametrize("axis", [None, 0])
-def test_cuda_dot_body_owns_arguments_outputs_and_cache(dtype, axis, cuda_backend, monkeypatch):
+def test_cuda_dot_body_owns_arguments_outputs_and_cache(dtype, cuda_backend, monkeypatch):
     ring = large_prime_ring(128, dtype)[:3]
-    idx = Node(Op.GIDX, dtypes.index, arg=axis)
+    idx = Node.gidx(ring.storage_size)
     # The scheduled CALL binds all ten slots. The generated kernel uses six.
     bindings = [Node(Op.PARAM, dtype, arg=ParamArg(i, ring.storage_size, "cuda:0")) for i in range(10)]
     a, b, c, d = [bindings[i].index(idx).load() for i in (0, 2, 5, 9)]
@@ -171,7 +170,7 @@ def test_cuda_dot_body_owns_arguments_outputs_and_cache(dtype, axis, cuda_backen
 
 def test_after_dependency_order_controls_source_and_cache(cuda_backend):
     ring = large_prime_ring(128, dtypes.uint32)[:1]
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(ring.storage_size)
     slots = [Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "cuda:0")) for i in range(4)]
     a, b, c = [s.index(idx).load() for s in slots[1:]]
     asts = []
@@ -203,7 +202,7 @@ def test_after_dependency_order_controls_source_and_cache(cuda_backend):
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
 def test_cuda_materializes_shared_load_without_scheduling(dtype):
     ring = large_prime_ring(128, dtype)[:1]
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(ring.storage_size)
     a, b, x = [Node(Op.PARAM, dtype, arg=ParamArg(i, ring.storage_size, "cuda:0")) for i in range(3)]
     value = x.index(idx).load()
     stores = (a.index(idx).store(value), b.index(idx).store((value + value).mod_reduce(None)))
@@ -218,7 +217,7 @@ def test_cuda_materializes_shared_load_without_scheduling(dtype):
 def test_cuda_single_output_scalar_after_executes_in_dependency_order(cuda_device, dtype, chained):
     device = cuda_device.device
     ring = large_prime_ring(128, dtype)[:1]
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(ring.storage_size)
     slots = [Node(Op.PARAM, dtype, arg=ParamArg(i, ring.storage_size, "cuda:0")) for i in range(4)]
     a, b = [s.index(idx).load() for s in slots[1:3]]
     first = (a * b).mod_reduce(None)
@@ -248,7 +247,7 @@ def test_cuda_single_output_scalar_after_executes_in_dependency_order(cuda_devic
 def test_cuda_mod_reduce_consumes_after_value(cuda_device, dtype, case):
     device = cuda_device.device
     ring = large_prime_ring(128, dtype)[:3]
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(ring.storage_size)
     slots = [Node(Op.PARAM, dtype, arg=ParamArg(i, ring.storage_size, "cuda:0")) for i in range(4)]
     a, b, c = [s.index(idx).load() for s in slots[1:]]
     dependency = (b * c).mod_reduce(None)
@@ -301,7 +300,7 @@ def test_cuda_mod_reduce_consumes_after_value(cuda_device, dtype, case):
 @pytest.mark.parametrize("boundary", ["wrapped", "nested", "dependency"])
 def test_cuda_rejects_split_modular_after(dtype, op, boundary):
     ring = large_prime_ring(128, dtype)[:1]
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(ring.storage_size)
     slots = [Node(Op.PARAM, dtype, arg=ParamArg(i, ring.storage_size, "cuda:0")) for i in range(3)]
     a, b = [s.index(idx).load() for s in slots[1:]]
     raw = {Op.MUL: a * b, Op.SUB: a - b, Op.NEG: -a}[op]
@@ -321,7 +320,7 @@ def test_cuda_rejects_split_modular_after(dtype, op, boundary):
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
 def test_shared_lazy_prefix_can_feed_reduced_and_longer_outputs(dtype):
     ring = large_prime_ring(128, dtype)[:1]
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(ring.storage_size)
     slots = [Node(Op.PARAM, dtype, arg=ParamArg(i, ring.storage_size, "cuda:0")) for i in range(6)]
     a, *xs = [s.index(idx).load() for s in slots[2:]]
     products = [(a * x).mod_reduce(None) for x in xs]

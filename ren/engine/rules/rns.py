@@ -1,15 +1,18 @@
 """Build scalar kernels for RNS basis changes and conversions to and from signed coefficient words."""
 
-from dataclasses import replace
-
 from ren.dtype import dtypes
 from ren.engine.pattern import pat, rules
 from ren.engine.rules.modular import mod_add, mod_sub, mont_mul, mont_reduce
 from ren.ir import Node, Op
-from ren.ir.node import from_rns_limb_count
+from ren.ir.node import KernelInfo, from_rns_limb_count
 from ren.montgomery import context
-from ren.ring import Domain, Residue, RingSpec
+from ren.ring import Residue, RingSpec
 from ren.tables import Tables, crt_precompute
+
+
+def _rns_call(kernel: Node, inputs: tuple[Node, ...], *effects: Node) -> Node:
+    info = KernelInfo(kernel.arg.device, name=kernel.arg.name)
+    return Node.linear(kernel.replace(src=effects, arg=info).call(*inputs))
 
 
 def _horner_step(acc: Node, word: Node, prime: Node, pinv: Node, r2: Node, radix: Node) -> Node:
@@ -28,7 +31,7 @@ def _to_rns(kernel: Node, out: Node, conversion: Node) -> Node:
     inputs = (out, conversion.src[0], *tables)
     dst, src, primes, pinvs, r2s, radixes = (Node.param(slot, arg) for slot, arg in enumerate(inputs))
 
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(ring.storage_size)
     i, coeff = idx >> (n.bit_length() - 1), idx & (n - 1)
     prime, pinv = primes.index(i).load(), pinvs.index(i).load()
     r2, radix = r2s.index(i).load(), radixes.index(i).load()
@@ -46,8 +49,7 @@ def _to_rns(kernel: Node, out: Node, conversion: Node) -> Node:
         reduced = partial.store(_horner_step(partial.load(), word, prime, pinv, r2, radix)).end(k)
         result = acc.after(reduced).index(first).load()
 
-    body = kernel.replace(src=(dst.index(idx).store(result),), arg=replace(kernel.arg, ring=ring, domain=Domain.COEFF))
-    return Node.linear(body.call(*inputs))
+    return _rns_call(kernel, inputs, dst.index(idx).store(result))
 
 
 def _from_rns(kernel: Node, out: Node, conversion: Node) -> Node:
@@ -58,7 +60,7 @@ def _from_rns(kernel: Node, out: Node, conversion: Node) -> Node:
     ring, device = kernel.arg.ring, kernel.arg.device
     n, dtype, words = ring.n, ring.dtype, from_rns_limb_count(ring)
     u32, wide = dtypes.uint32, dtypes.uint64 if ring.dtype is dtypes.uint32 else dtypes.uint128
-    coeff, first = Node(Op.GIDX, dtypes.index), Node.const(0, dtypes.index)
+    coeff, first = Node.gidx(n), Node.const(0, dtypes.index)
     rt = Tables(device).ring(ring)
     tables = (rt.primes, rt.mont_p_inv, rt.mont_r2, rt.mont_radix32, rt.crt_inverses, rt.crt_partial_prods, rt.crt_q_half, rt.crt_q)
     inputs = (out, conversion.src[0], *tables)
@@ -119,9 +121,7 @@ def _from_rns(kernel: Node, out: Node, conversion: Node) -> Node:
     written = dst.index(coeff + s * n).store(above_half.where(word - q_word - borrowed.load(), word))
     next_borrow = word.eq(q_word).where(borrowed.load(), (word < q_word).cast(u32))
     centered = borrow.after(written).index(first).store(next_borrow).end(s)
-    # A single-limb iteration space gives GIDX one work item per coefficient.
-    body = kernel.replace(src=(centered,), arg=replace(kernel.arg, ring=ring[:1], domain=Domain.COEFF))
-    return Node.linear(body.call(*inputs))
+    return _rns_call(kernel, inputs, centered)
 
 
 def _weighted_sum(digits: list[Node], ring: RingSpec, q: int) -> Node:
@@ -159,7 +159,7 @@ def _to_ring(kernel: Node, out: Node, conversion: Node) -> Node | None:
 
     inputs = (out, conversion.src[0])
     dst, src = (Node.param(slot, arg) for slot, arg in enumerate(inputs))
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(ring.n)
     rows = {p: src.index(idx + i * ring.n).load() for i, p in enumerate(ring.moduli)}
     radix = 1 << (ring.dtype.itemsize * 8)
     negative = Node.const(0, dtypes.bool) if conversion.arg.residue is Residue.BALANCED else None
@@ -185,12 +185,11 @@ def _to_ring(kernel: Node, out: Node, conversion: Node) -> Node | None:
                 correction = Node.const(ring.q * radix % q, ring.dtype)
                 value = negative.where(mod_sub(value, correction, Node.const(q, ring.dtype)), value)
         stores.append(dst.index(idx + j * ring.n).store(value))
-    body = kernel.replace(src=tuple(stores), arg=replace(kernel.arg, ring=ring[:1], domain=Domain.COEFF))
-    return Node.linear(body.call(*inputs))
+    return _rns_call(kernel, inputs, *stores)
 
 
 rns_lowerings = rules([
-    (pat.kernel.sink(pat.out(Op.PARAM).unwrap(Op.INDEX).store(pat.conversion(Op.TO_RING))), _to_ring),
-    (pat.kernel.sink(pat.out(Op.PARAM).unwrap(Op.INDEX).store(pat.conversion(Op.TO_RNS))), _to_rns),
-    (pat.kernel.sink(pat.out(Op.PARAM).unwrap(Op.INDEX).store(pat.conversion(Op.FROM_RNS))), _from_rns),
+    (pat.kernel.sink(pat.out(Op.PARAM).store(pat.conversion(Op.TO_RING))), _to_ring),
+    (pat.kernel.sink(pat.out(Op.PARAM).store(pat.conversion(Op.TO_RNS))), _to_rns),
+    (pat.kernel.sink(pat.out(Op.PARAM).store(pat.conversion(Op.FROM_RNS))), _from_rns),
 ])

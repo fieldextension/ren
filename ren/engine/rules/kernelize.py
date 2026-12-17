@@ -94,14 +94,15 @@ def prepare_kernel(body: Node) -> Node | None:
     """Lower ring operations and index a kernel's buffer accesses before dot fusion."""
     if body.op is Op.LINEAR:
         return body  # Nested function calls already have scheduled kernels.
-    if body.op is not Op.SINK or not isinstance(body.arg, KernelInfo):
+    if body.op is not Op.SINK or not isinstance(body.arg, KernelInfo) or body.arg.ring is None:
         return None
     if DEBUG:
         for n in body.toposort():
             assert n.op not in GroupOp.Lowered, f"{n.op} should not exist after lower_ops"
     # Analyze polynomial bounds before expanding constants and indexing views.
+    idx = Node.gidx(body.arg.ring.storage_size)
     analysis = analyze_ring_lowering(body)
-    body = rewrite(body, lower_ring(analysis), bottom_up=True, name="lower_ring")
-    body = rewrite(body, indexify, name="indexify")
+    body = rewrite(body, lower_ring(analysis, idx), bottom_up=True, name="lower_ring")
+    body = rewrite(body, indexify(idx), name="indexify")
     # Quotient views need the ring to compute their offsets in indexify.
     return rewrite(body, strip_ring, name="strip_ring")

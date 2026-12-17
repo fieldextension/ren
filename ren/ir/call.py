@@ -1,7 +1,17 @@
 from collections.abc import Iterable, Sequence
 
+from ren.utils import unwrap
+
 from .node import Node
 from .op import Op
+
+
+def iteration_size(nodes: Iterable[Node]) -> int:
+    """One work item per global index, or one in total for a scalar kernel."""
+    sizes = {node.src[0].const_val for node in nodes if node.op is Op.GIDX}
+    if len(sizes) > 1:
+        raise ValueError("a kernel must use the same GIDX size throughout")
+    return unwrap(sizes.pop()) if sizes else 1
 
 
 def kernel_params(nodes: Iterable[Node]) -> tuple[Node, ...]:
@@ -114,4 +124,4 @@ def store_target(store: Node) -> Node:
     return (target.src[0] if target.op is Op.INDEX else target).base
 
 
-__all__ = ["kernel_params", "program_bindings", "buffer_bindings", "get_output_slots", "linearize", "loop_ranges", "store_target"]
+__all__ = ["iteration_size", "kernel_params", "program_bindings", "buffer_bindings", "get_output_slots", "linearize", "loop_ranges", "store_target"]

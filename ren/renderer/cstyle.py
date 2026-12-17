@@ -98,7 +98,7 @@ class CStyleRenderer:
                 continue
             if n.op is Op.CONST and child_count[n]:
                 raise ValueError("Rendering requires a concrete dtype for weakint operands")
-            if n.op in {Op.CONST, Op.SINK, Op.DEVICE}:
+            if n.op in {Op.CONST, Op.SINK}:
                 continue
             if n.op is Op.BUFFER:
                 expr_for[n] = f"reg{n.arg.slot}"

@@ -24,8 +24,8 @@ def program(
 
 
 def specialized(op: Op | set[Op]) -> Pat:
-    """Bind the output parameter for both direct and indexed stores."""
-    return pat.kernel.sink(pat.out(Op.PARAM).unwrap(Op.INDEX).store(pat.node(op)))
+    """Match a kernel that writes a whole buffer."""
+    return pat.kernel.sink(pat.out(Op.PARAM).store(pat.node(op)))
 
 
 __all__ = ["program", "specialized"]

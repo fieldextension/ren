@@ -10,6 +10,7 @@ from ren.dtype import BoolFmt, DType, FloatFmt, FmtStr, IntFmt, dtypes
 from ren.device import Device
 from ren.ir import Node
 from ren.poly import Poly
+from ren.ring import RingSpec
 from tests.utils import eval_scalar
 
 
@@ -202,7 +203,7 @@ def test_uint128_consumes_montgomery_product():
         product = (Node.const(1, dtypes.uint64).mod_reduce(None) * x).mod_reduce(None)
         return (_wide(product) + _wide(x)).cast(dtypes.uint64)
 
-    assert eval_scalar(build, [a], dtypes.uint64) == [2 * x for x in a]
+    assert eval_scalar(build, [a], dtypes.uint64, ring=RingSpec(8, (17,))) == [2 * x for x in a]
 
 
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])

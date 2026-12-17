@@ -32,7 +32,7 @@ _handlers = rules([
     (pat.n(Op.BUFFER), lambda n: ((), lambda k, src: [None] * n.arg.size)),
     (pat.n(Op.RANGE), lambda n: (n.src, lambda k, src: int(src[0]))),
     (pat.n(Op.END), lambda n: ((), lambda k, src: None)),
-    (pat(Op.GIDX), lambda: ((), lambda k, src: np.arange(k.ring.storage_size, dtype=to_np_dtype(dtypes.index)))),
+    (pat.n(Op.GIDX), lambda n: (n.src, lambda k, src: np.arange(int(src[0]), dtype=to_np_dtype(dtypes.index)))),
     (pat.n(Op.CAST, pat(Op.CONST)), lambda n: ((), lambda k, src, value=np.asarray(n.const_val, dtype=to_np_dtype(n.dtype)): value)),
     (pat.n(Op.CAST), lambda n: (n.src, lambda k, src: src[0])),
     (pat.n(Op.CONST_ARRAY), lambda n: ((), lambda k, src, value=np.asarray(n.arg, dtype=to_np_dtype(n.dtype)): value)),

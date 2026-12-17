@@ -1031,7 +1031,7 @@ def test_jit_replay_builds_fresh_output_after_execution():
     ring = large_prime_ring(4)
     output = Buffer("python", ring.nbytes)
     param = Node.param(0, Node.from_buffer(output, ring.dtype))
-    body = Node.sink(param.index(Node(Op.GIDX, dtypes.index)).store(Node.const(7, ring.dtype))).replace(arg=KernelInfo("python", ring))
+    body = Node.sink(param.index(Node.gidx(ring.storage_size)).store(Node.const(7, ring.dtype))).replace(arg=KernelInfo("python", ring))
 
     def build(buffers):
         (result,) = buffers

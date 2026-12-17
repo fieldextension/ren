@@ -378,13 +378,13 @@ class TestConstFolding:
     @pytest.mark.parametrize("index", [None, -1, 2])
     def test_constant_table_keeps_unknown_or_invalid_index(self, index):
         table = Node(Op.CONST_ARRAY, dtypes.uint64, arg=(17, 97))
-        idx = Node(Op.GIDX, dtypes.index) if index is None else Node.const(index, dtypes.index)
+        idx = Node.gidx(2) if index is None else Node.const(index, dtypes.index)
         value = table.index(idx).load()
         assert value.const_val is None
         assert rewrite(value, fold) is value
 
     def test_constant_table_keeps_index_dependencies(self):
-        dependency = Node(Op.GIDX, dtypes.index)
+        dependency = Node.gidx(2)
         index = Node.const(1, dtypes.index).after(dependency)
         value = Node(Op.CONST_ARRAY, dtypes.uint64, arg=(17, 97)).index(index).load()
         assert rewrite(value, fold) is value

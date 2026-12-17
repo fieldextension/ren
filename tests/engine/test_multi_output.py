@@ -20,7 +20,7 @@ def device(request):
 @pytest.mark.parametrize("outputs", [1, 2])
 def test_generated_kernel_indexing_and_conditionals(device, dtype, outputs):
     ring = large_prime_ring(128, dtype)[:3]
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(ring.storage_size)
     sizes = [ring.storage_size] * outputs + [ring.storage_size + ring.n, ring.storage_size]
     slots = [Node(Op.PARAM, dtype, arg=ParamArg(i, size, device)) for i, size in enumerate(sizes)]
     left = slots[-2].index(idx + ring.n).load()
@@ -58,7 +58,7 @@ def test_generic_multi_output_kernel_executes_load_and_add(device, dtype, materi
     backend = Device[device]
     source_ring = large_prime_ring(128, dtype)[:3]
     ring = source_ring[start : start + 1]
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(ring.storage_size)
     slots = [Node(Op.PARAM, dtype, arg=ParamArg(i, (source_ring if i in (1, 2) else ring).storage_size, device)) for i in range(4)]
     load_idx = idx + start * ring.n if start else idx
     a, b = (s.index(load_idx).load() for s in slots[1:3])
@@ -85,7 +85,7 @@ def test_generic_multi_output_kernel_executes_load_and_add(device, dtype, materi
 
 def test_generated_outputs_keep_their_own_dtype(device):
     ring = large_prime_ring(128, dtypes.uint64)[:1]
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(ring.storage_size)
     types = (dtypes.uint64, dtypes.uint32, dtypes.uint64)
     slots = [Node(Op.PARAM, dtype, arg=ParamArg(i, ring.storage_size, device)) for i, dtype in zip((0, 2, 3), types)]
     value = slots[0].index(idx).load()
@@ -106,7 +106,7 @@ def test_packed_output_stores_share_one_parameter(device):
     ring = large_prime_ring(128, dtypes.uint32)[:2]
     extent = ring.storage_size
     out = Node(Op.PARAM, ring.dtype, arg=ParamArg(0, 2 * extent, device))
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(ring.storage_size)
     value = idx.cast(ring.dtype)
     stores = (out.index(idx).store(value), out.index(idx + extent).store(value + 1))
     kernel = Node(Op.SINK, src=stores, arg=KernelInfo(device, ring, Domain.COEFF))
@@ -121,7 +121,7 @@ def test_packed_output_stores_share_one_parameter(device):
 def test_packed_output_requires_disjoint_in_bounds_writes(offset):
     ring = large_prime_ring(128, dtypes.uint32)[:2]
     out = Node(Op.PARAM, ring.dtype, arg=ParamArg(0, 2 * ring.storage_size, "python"))
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(ring.storage_size)
     stores = (out.index(idx).store(Node.const(0, ring.dtype)), out.index(idx + offset).store(Node.const(1, ring.dtype)))
     kernel = Node(Op.SINK, src=stores, arg=KernelInfo("python", ring, Domain.COEFF))
     with pytest.raises(ValueError, match="disjoint in-bounds stores"):

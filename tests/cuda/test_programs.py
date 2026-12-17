@@ -57,7 +57,7 @@ def _random(dist) -> Node:
 
 def _generated() -> Node:
     ring = RING[:2]
-    idx = Node(Op.GIDX, dtypes.index)
+    idx = Node.gidx(ring.storage_size)
     out, a, b = (_param(i, ring.dtype, ring.storage_size) for i in range(3))
     value = (a.index(idx).load() + b.index(idx).load()).mod_reduce(None)
     return Node(Op.SINK, src=(out.index(idx).store(value),), arg=KernelInfo("cuda:0", ring, Domain.NTT))
@@ -102,32 +102,23 @@ def _lower(body: Node) -> tuple[Node, ...]:
     return compile_linear(Node(Op.LINEAR, src=(call,))).src
 
 
-@pytest.mark.parametrize("indexed", [False, True])
 @pytest.mark.parametrize("target,mode", [(RING[:3], Residue.BALANCED), (RING[2:], Residue.NONNEGATIVE)], ids=["prefix", "base_change"])
-def test_to_ring_generates_one_thread_per_coefficient(target, mode, indexed, python_tables):
+def test_to_ring_generates_one_thread_per_coefficient(target, mode, python_tables):
     ring = RING[:2]
     body = _specialized(Op.TO_RING, ring, arg=ToRingArg(target, mode), out_size=target.storage_size)
-    if indexed:
-        out, value = body.src[0].src
-        body = body.replace(src=(out.index(Node(Op.GIDX, dtypes.index)).store(value),))
     (call,) = _lower(body)
     sink, source = call.body.src
     assert call.inputs == kernel_params(body.toposort())
     assert set(call.body.arg.outs) == {0} and call.body.arg.threads == N
-    assert sink.arg.ring == ring[:1] and sink.arg.domain is Domain.COEFF
     assert len(sink.src) == len(target.moduli)
     assert all(n.op not in (Op.TO_RING, Op.TO_RNS, Op.FROM_RNS) for n in sink.toposort())
     assert f"if (idx >= {N}ULL) return;" in source.arg
     assert_matches_signature(call)
 
 
-@pytest.mark.parametrize("indexed", [False, True])
-def test_to_rns_generates_one_thread_per_residue(indexed, python_tables):
+def test_to_rns_generates_one_thread_per_residue(python_tables):
     ring = RING[:2]
     body = _specialized(Op.TO_RNS, ring, arg=ToRnsArg(ring, 3), in_dtype=dtypes.uint32, in_size=N * 3)
-    if indexed:
-        out, value = body.src[0].src
-        body = body.replace(src=(out.index(Node(Op.GIDX, dtypes.index)).store(value),))
     (call,) = _lower(body)
     assert call.body.arg.outs == (0,)
     assert call.body.arg.threads == ring.storage_size

@@ -71,8 +71,8 @@ class KernelInfo:
     """Kernel metadata attached to compute SINK roots."""
 
     device: str
-    ring: RingSpec | None = None  # Input ring for specialized ops, GIDX iteration space for generated kernels
-    domain: Domain | None = None  # Domain for CONST expansion (NTT=broadcast, COEFF=sparse)
+    ring: RingSpec | None = None  # Ring for polynomial arithmetic and specialized ops
+    domain: Domain | None = None  # Dot fusion requires NTT inputs.
     name: str = "ren_kernel"
 
 
@@ -222,6 +222,11 @@ class Node(ScalarMixin, metaclass=CacheMeta):
     def register(slot: int, size: int, dtype: DType, device: str) -> Node:
         """Storage private to each work item of a kernel, addressed like a buffer."""
         return Node(Op.BUFFER, dtype, arg=ParamArg(slot, size, device, addrspace=AddrSpace.REG))
+
+    @staticmethod
+    def gidx(size: int) -> Node:
+        """Index of a parallel work item in [0, size)."""
+        return Node(Op.GIDX, dtypes.index, src=(Node.const(size, dtypes.index),))
 
     @staticmethod
     def range(bound: Node | int, axis: int) -> Node:
@@ -790,7 +795,7 @@ class Node(ScalarMixin, metaclass=CacheMeta):
             return _format_int(self.arg)
         if self.op in GroupOp.Defines:
             return f"{self.arg.slot}: {self.arg.device}[{self.arg.size}]"
-        if self.op in {Op.GIDX, Op.DEVICE, Op.RANGE}:
+        if self.op in {Op.DEVICE, Op.RANGE}:
             return str(self.arg)
         if self.op is Op.BUFFER_VIEW:
             size, offset = self.arg
