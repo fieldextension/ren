@@ -10,6 +10,8 @@ from . import lowering
 
 
 _PRELUDE = """\
+#ifndef REN_BITREVERSE_H
+#define REN_BITREVERSE_H
 #include <stdbool.h>
 
 static inline unsigned long long ren_bitreverse64(unsigned long long x) {
@@ -18,6 +20,7 @@ static inline unsigned long long ren_bitreverse64(unsigned long long x) {
   x = ((x >> 4) & 0x0F0F0F0F0F0F0F0FULL) | ((x & 0x0F0F0F0F0F0F0F0FULL) << 4);
   return __builtin_bswap64(x);
 }
+#endif
 """
 
 
@@ -37,8 +40,8 @@ class CRenderer(CStyleRenderer):
         tables, params, lines = self.render_body(nodes)
         return "\n".join([
             _PRELUDE,
-            *(f"static const {decl}" for decl in tables),
             f"void {sink.arg.name}({params}) {{",
+            *(f"  static const {decl}" for decl in tables),
             f"  for (unsigned long long idx = 0; idx < {iteration_size(nodes)}ULL; idx++) {{",
             *(f"    {line}" for line in lines),
             "  }",

@@ -1,4 +1,5 @@
 from .engine.jit import jit as jit
+from .export import export as export
 from .container import PolyContainer as PolyContainer
 from .poly import realize as realize
 from .function import function as function

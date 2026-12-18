@@ -1,3 +1,6 @@
+#ifndef REN_MODARITH_H
+#define REN_MODARITH_H
+
 // Same-modulus arithmetic on canonical residues in [0, p).
 // Layout convention: [prime][coeff] = [p0[0..n-1], p1[0..n-1], ...]
 
@@ -47,3 +50,5 @@ static inline unsigned long long ren_mont_mul_u64(unsigned long long a,
   unsigned long long r = (unsigned long long)((z + u) >> 64);
   return (r >= p) ? (r - p) : r;
 }
+
+#endif

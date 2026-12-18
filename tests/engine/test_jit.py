@@ -1653,7 +1653,7 @@ def test_jit_gc_scope_covers_capture_cleanup_and_replay(monkeypatch: pytest.Monk
         def __del__(self):
             states.append(gc.isenabled())
 
-    capture = ren.jit._capture
+    capture = ren.jit.capture
     replay = jit_module.CapturedPlan.replay
 
     def capture_with_local(*args, **kwargs):
@@ -1664,7 +1664,7 @@ def test_jit_gc_scope_covers_capture_cleanup_and_replay(monkeypatch: pytest.Monk
         states.append(gc.isenabled())
         return replay(*args, **kwargs)
 
-    monkeypatch.setattr(ren.jit, "_capture", capture_with_local)
+    monkeypatch.setattr(ren.jit, "capture", capture_with_local)
     monkeypatch.setattr(jit_module.CapturedPlan, "replay", checked_replay)
     x = Poly([1, 2, 3, 4], large_prime_ring(4)).realize()
     step = ren.jit(lambda x, factor: x * factor)
