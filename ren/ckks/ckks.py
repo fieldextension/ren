@@ -15,7 +15,6 @@ from ren.ckks.utils import NoiseStats
 from ren.bigfloat import BigFloat, FloatLike
 from ren.container import PolyContainer
 from ren.poly import Poly
-from ren.random import ChaChaRng
 from ren.ring import Residue, RingSpec
 from ren.ckks.errors import InvalidParameterError, ParameterMismatchError
 
@@ -219,11 +218,11 @@ class Plaintext(SlotArithmetic[Scalar]):
         object.__setattr__(self, "noise_info", state["noise_info"])
         object.__setattr__(self, "_values", None)
 
-    def encrypt(self, rng: ChaChaRng | None = None) -> Ciphertext:
+    def encrypt(self) -> Ciphertext:
         """
         Encrypt using the current context.
         """
-        return encrypt(self, rng=rng)
+        return encrypt(self)
 
     def _prepare(self, other: object) -> tuple[Plaintext, Plaintext] | None:
         return self._align(other) if isinstance(other, Plaintext) else None
@@ -342,7 +341,7 @@ def decode(pt: Plaintext, length: int | None = None, *, prec: int | None = None)
     return slots[:length].astype(np.complex128, copy=False).tolist()
 
 
-def encrypt(pt: Plaintext, rng: ChaChaRng | None = None) -> Ciphertext:
+def encrypt(pt: Plaintext) -> Ciphertext:
     """Encrypt a plaintext using the active CKKS context.
 
     Requires a public key or a single-party secret key. Multiparty contexts
@@ -354,9 +353,9 @@ def encrypt(pt: Plaintext, rng: ChaChaRng | None = None) -> Ciphertext:
         # TODO: handle coeffs vs slots noise
         # TODO use heuristic noise
         noise_info = _fresh_encryption_noise(pt.ring.n, ctx.params.noise_dist) + pt.noise_info
-        rlwe = RLWECiphertext._encrypt(pt.m, secret=ctx.keyset.sk, error_dist=ctx.params.noise_dist, output_noise_info=noise_info, rng=rng)
+        rlwe = RLWECiphertext._encrypt(pt.m, secret=ctx.keyset.sk, error_dist=ctx.params.noise_dist, output_noise_info=noise_info)
     elif ctx.keyset.pk is not None:
-        rlwe = ctx.keyset.pk.encrypt(pt.m, ctx.params, noise_info=pt.noise_info, rng=rng)
+        rlwe = ctx.keyset.pk.encrypt(pt.m, ctx.params, noise_info=pt.noise_info)
     else:
         raise RuntimeError("encryption requires a public key or a single-party secret key")
     return Ciphertext(a=rlwe.a, b=rlwe.b, noise_info=rlwe.noise_info, _values=pt._values)
@@ -613,12 +612,12 @@ class Ciphertext(SlotArithmetic[Plaintext | Scalar], RLWECiphertext):
             if max_abs * current.params.scale(self.ring) > self.ring.q // 2:
                 raise OverflowError("Ciphertext overflow is occurring")
 
-    def rerandomize(self, rng: ChaChaRng | None = None) -> Ciphertext:
+    def rerandomize(self) -> Ciphertext:
         """Add a fresh encryption of zero at this ciphertext's level.
 
         Preserve any tracked slot values.
         """
-        return (self + encrypt(Plaintext.zero(level=self.level), rng=rng)).replace(_values=self._values)
+        return (self + encrypt(Plaintext.zero(level=self.level))).replace(_values=self._values)
 
     @classmethod
     def _from_rlwe(cls, ct: RLWECiphertext, *, msg_bound: float | None = None) -> Self:

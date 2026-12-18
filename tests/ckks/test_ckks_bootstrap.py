@@ -10,7 +10,6 @@ from ren.dtype import dtypes
 from ren.ir import Node, Op
 from ren.poly import Poly
 from ren.polydist import KeyDist, SparseTernary
-from ren.random import set_global_rng_seed
 from ren.ring import Domain
 from ren.ckks import (
     BootstrappingParams,
@@ -383,7 +382,7 @@ def _small_encapsulation_params(*, h: int = 32, secret_key_dist: KeyDist | None 
 
 @pytest.fixture(scope="module")
 def encapsulation_keys() -> CKKSKeySet:
-    set_global_rng_seed(43)
+    ren.random.seed(43)
     return keygen(_small_encapsulation_params()).realize()
 
 
@@ -460,7 +459,7 @@ def test_bootstrap_with_sparse_encapsulation(encapsulation_keys: CKKSKeySet):
 
 def test_bootstrap_with_sparse_encapsulation_and_sparse_scheme_secret():
     """Encapsulation with a sparse (rather than the default dense) scheme secret."""
-    set_global_rng_seed(43)
+    ren.random.seed(43)
     params = _small_encapsulation_params(secret_key_dist=SparseTernary(n=1 << 10, h=128))
     sparse_ctx = keygen(params).realize().context()
     with sparse_ctx:
@@ -519,7 +518,7 @@ def test_sparse_encapsulation_param_validation():
 
 @pytest.fixture(scope="module")
 def encap_default_ctx():
-    set_global_rng_seed(44)
+    ren.random.seed(44)
     return keygen(CKKSParams.default()).realize().context()
 
 

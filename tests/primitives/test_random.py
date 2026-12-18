@@ -52,6 +52,16 @@ def test_chacha_rng_replays_a_reserved_stream():
     assert first == second
 
 
+def test_draw_uses_device_or_generator():
+    ring = mixed_prime_ring(64)
+    rng = ChaChaRng("python", bytes(32))
+    with Device.scope("cuda:999"):
+        assert Poly.uniform(ring, device="python").device == "python"
+        assert Poly.uniform(ring, rng=rng).device == "python"
+    with pytest.raises(TypeError, match="device and rng"):
+        Poly.uniform(ring, device="python", rng=rng)
+
+
 def test_draws_keep_their_stream_when_realized_in_reverse_order():
     ring = mixed_prime_ring(64)
     seed = bytes(range(32))

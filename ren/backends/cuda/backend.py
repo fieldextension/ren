@@ -1,5 +1,4 @@
 import ctypes
-import os
 import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -10,7 +9,6 @@ from ren.backend import Backend
 from ren.context import DEBUG
 from ren.dtype import DType, dtypes
 from ren.ir.node import Node
-from ren.random import ChaChaRng
 
 from . import api as cuda
 from .allocator import CUDAAllocator
@@ -80,27 +78,12 @@ class CUDABackend(Backend):
         self._allocator = CUDAAllocator(self)
         self._block_size_cache: dict[tuple, int] = {}
         self._make_kernel_cache: dict[Node, CUDAProgram] = {}
-        # We can't allocate buffers in the constructor, so set default rng lazily
-        self._default_rng: ChaChaRng | None = None
         if DEBUG >= 1:
             print(f"cuda backend init device={device} arch={self.arch}")
 
     @property
     def allocator(self) -> CUDAAllocator:
         return self._allocator
-
-    def set_default_rng(self, rng: ChaChaRng):
-        if not isinstance(rng, ChaChaRng):
-            raise TypeError("rng must be a ChaChaRng")
-        if rng.device != self.device:
-            raise ValueError(f"RNG device mismatch: {rng.device} != {self.device}")
-        self._default_rng = rng
-
-    def default_rng(self) -> ChaChaRng:
-        if self._default_rng is None:
-            self.set_default_rng(ChaChaRng(self.device, os.urandom(ChaChaRng.seed_size)))
-        assert self._default_rng is not None
-        return self._default_rng
 
     def _launch_dims(self, func: Any, size: int, shared_mem: int) -> tuple[tuple[int], tuple[int]]:
         block_hint = self._get_optimal_block_size(func, shared_mem)

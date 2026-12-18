@@ -1,4 +1,3 @@
-import os
 import operator
 from collections.abc import Sequence
 from typing import Any
@@ -14,7 +13,6 @@ from ren.engine.codegen import linearize
 from ren.engine.pattern import pat, rules
 from ren.ir import Node, Op
 from ren.backends.python.random import rand
-from ren.random import ChaChaRng
 from ren.ring import RingSpec
 from ren import tables
 
@@ -188,8 +186,6 @@ class PythonBackend(Backend):
     def __init__(self) -> None:
         self._allocator = PythonAllocator()
         self._make_kernel_cache: dict[Node, PythonProgram] = {}
-        # We can't allocate buffers in the constructor, so set default rng lazily
-        self._default_rng: ChaChaRng | None = None
 
     @property
     def allocator(self) -> PythonAllocator:
@@ -205,19 +201,6 @@ class PythonBackend(Backend):
         if (program := self._make_kernel_cache.get(body)) is None:
             program = self._make_kernel_cache[body] = PythonProgram(self, body)
         return program
-
-    def set_default_rng(self, rng: ChaChaRng):
-        if not isinstance(rng, ChaChaRng):
-            raise TypeError("rng must be a ChaChaRng")
-        if rng.device != self.device:
-            raise ValueError(f"RNG device mismatch: {rng.device} != {self.device}")
-        self._default_rng = rng
-
-    def default_rng(self) -> ChaChaRng:
-        if self._default_rng is None:
-            self.set_default_rng(ChaChaRng(self.device, os.urandom(ChaChaRng.seed_size)))
-        assert self._default_rng is not None
-        return self._default_rng
 
     def _rns_rows(self, data: Any, ring: RingSpec) -> np.ndarray:
         return np.asarray(data, dtype=to_np_dtype(ring.dtype)).reshape(len(ring.moduli), ring.n)

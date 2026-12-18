@@ -4,11 +4,9 @@ from operator import add
 from typing import Self
 
 from ren.bigfloat import FloatLike
-from ren.device import Device
 from ren.container import PolyContainer
 from ren.poly import Poly
 from ren.polydist import PolyDistWithBounds
-from ren.random import ChaChaRng
 from ren.ring import RingSpec
 from ren.ckks.errors import ParameterMismatchError
 
@@ -71,7 +69,6 @@ class RLWECiphertext(PolyContainer):
         error_dist: PolyDistWithBounds,
         output_noise_info: CKKSNoiseInfo | None = None,
         mask: Poly | None = None,
-        rng: ChaChaRng | None = None,
     ) -> RLWECiphertext:
         """Encrypt a polynomial under a small secret without an active context.
 
@@ -82,16 +79,12 @@ class RLWECiphertext(PolyContainer):
         device = m.device or (mask.device if mask is not None else None) or secret.device
         if mask is not None and (mask.ring != m.ring or (mask.device is not None and mask.device != device)):
             raise ParameterMismatchError("encryption mask must match the message ring and device")
-        if rng is not None and device is not None and rng.device != device:
-            raise ParameterMismatchError(f"encryption device is {device}, got RNG on {rng.device}")
         ring = m.ring
         if output_noise_info is None:
             output_noise_info = _fresh_encryption_noise(ring.n, error_dist)
         s = secret._to_ring_small_coeffs(ring)
-        if rng is None:
-            rng = Device[Device.canonicalize(device)].default_rng()
-        e = Poly.rand(error_dist, ring, rng=rng)
-        a = Poly.uniform(ring, rng=rng) if mask is None else mask
+        e = Poly.rand(error_dist, ring, device=device)
+        a = Poly.uniform(ring, device=device) if mask is None else mask
         return RLWECiphertext(a=a, b=-(a * s) + e + m, noise_info=output_noise_info)
 
     def _decrypt(self, secret: Poly) -> Poly:

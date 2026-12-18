@@ -267,38 +267,41 @@ class Poly(OpMixin):
         return cls.const(0, ring, device)
 
     @classmethod
-    def uniform_on_interval(cls, ring: RingSpec, *, bound: int, rng: ChaChaRng | None = None) -> Poly:
+    def uniform_on_interval(cls, ring: RingSpec, *, bound: int, device: str | None = None, rng: ChaChaRng | None = None) -> Poly:
         """Random coefficients uniformly distributed in [-bound, bound]."""
-        return cls.rand(UniformBounded(ring.n, bound), ring, rng=rng)
+        return cls.rand(UniformBounded(ring.n, bound), ring, device=device, rng=rng)
 
     @classmethod
-    def uniform(cls, ring: RingSpec, *, rng: ChaChaRng | None = None) -> Poly:
+    def uniform(cls, ring: RingSpec, *, device: str | None = None, rng: ChaChaRng | None = None) -> Poly:
         """Random coefficients uniformly distributed modulo q."""
-        return cls.rand(UniformModQ(ring.n), ring, rng=rng)
+        return cls.rand(UniformModQ(ring.n), ring, device=device, rng=rng)
 
     @classmethod
-    def ternary(cls, ring: RingSpec, rng: ChaChaRng | None = None) -> Poly:
+    def ternary(cls, ring: RingSpec, *, device: str | None = None, rng: ChaChaRng | None = None) -> Poly:
         """Ternary coefficients {-1, 0, 1} with probabilities (1/4, 1/2, 1/4)."""
-        return cls.rand(Ternary(n=ring.n), ring, rng=rng)
+        return cls.rand(Ternary(n=ring.n), ring, device=device, rng=rng)
 
     @classmethod
-    def sparse_ternary(cls, ring: RingSpec, *, rng: ChaChaRng | None = None, h: int) -> Poly:
+    def sparse_ternary(cls, ring: RingSpec, *, h: int, device: str | None = None, rng: ChaChaRng | None = None) -> Poly:
         """
         Sparse ternary coefficients {-1, 0, 1} with exactly h +-1 coefficients and n-h 0 coefficients.
         The locations of the nonzero coefficients are chosen as a uniformly random size-h subset of {0, ..., n-1},
         and each coefficient in those locations is independently set to -1 or 1 with probability 1/2.
         """
-        return cls.rand(SparseTernary(n=ring.n, h=h), ring, rng=rng)
+        return cls.rand(SparseTernary(n=ring.n, h=h), ring, device=device, rng=rng)
 
     @classmethod
-    def rand(cls, dist: PolyDist, ring: RingSpec, *, rng: ChaChaRng | None = None) -> Poly:
-        """Create a polynomial with coefficients drawn from the given distribution."""
+    def rand(cls, dist: PolyDist, ring: RingSpec, *, device: str | None = None, rng: ChaChaRng | None = None) -> Poly:
+        """Draw on the requested device or use the supplied generator's device."""
         if capturing:
             raise RuntimeError("Random number generation during jit capture is not supported")
+        if dist.n != ring.n:
+            raise ValueError(f"Ring degree mismatch: {ring.n} != {dist.n}")
         if rng is None:
-            rng = global_rng()
-        node = Node.random(rng=rng, dist=dist, ring=ring)
-        return cls(node)
+            rng = global_rng(device)
+        elif device is not None:
+            raise TypeError("device and rng are mutually exclusive")
+        return cls(Node.random(dist, ring, rng.key, rng.reserve()))
 
     @classmethod
     def const(cls, value: int, ring: RingSpec, device: str | None = None) -> Poly:

@@ -13,7 +13,6 @@ import ren
 from ren.bigfloat import BigFloat
 from ren.dtype import dtypes
 from ren.poly import Poly
-from ren.random import ChaChaRng, set_global_rng_seed
 from ren.ring import Domain, RingSpec
 from ren.ckks import Ciphertext, CKKSKeySet, Plaintext, decode, decrypt, encode, encrypt, CKKSParams, keygen
 from ren.ckks import encoding
@@ -32,7 +31,7 @@ params = get_test_params()
 
 @pytest.fixture(scope="module")
 def keys(test_params: CKKSParams) -> CKKSKeySet:
-    set_global_rng_seed(42)
+    ren.random.seed(42)
     rotations = {2**i for i in range(test_params.logn - 1)}
     return keygen(test_params, rotations=rotations, conjugation=True).realize()
 
@@ -481,7 +480,7 @@ HIGH_PRECISION_ACCEPTANCE_BITS = 70
 
 @pytest.fixture(scope="module")
 def high_precision_keys():
-    set_global_rng_seed(42)
+    ren.random.seed(42)
     params = high_precision_params()
     return keygen(params)
 
@@ -837,7 +836,7 @@ def test_function_rotate_matches_direct_without_plaintext_tracking(keys: CKKSKey
 @pytest.mark.parametrize("jitted, expected_calls", [(False, 3), (True, 2)], ids=["function", "jit"])
 def test_function_rebinds_context_inputs(keys: CKKSKeySet, jitted: bool, expected_calls: int):
     ctx = keys.context()
-    set_global_rng_seed(43)
+    ren.random.seed(43)
     alternate_ctx = keygen(keys.params, rotations={1}).realize().context()
     calls = 0
 
@@ -1220,12 +1219,13 @@ def test_rerandomize(keys: CKKSKeySet, level, key_kind, tracking):
         assert not ct.b.equals(res2.b)
 
 
-def test_rerandomize_accepts_shared_randomness(keys: CKKSKeySet):
-    seed = bytes(range(ChaChaRng.seed_size))
+def test_rerandomize_uses_device_generator(keys: CKKSKeySet):
     with keys.context(track_plaintext_values=True):
         ct = random_ciphertext(msg_bound=1000)
-        first = ct.rerandomize(rng=ChaChaRng(keys.device, seed))
-        second = ct.rerandomize(rng=ChaChaRng(keys.device, seed))
+        ren.random.seed(7)
+        first = ct.rerandomize()
+        ren.random.seed(7)
+        second = ct.rerandomize()
 
         assert first.a.equals(second.a)
         assert first.b.equals(second.b)

@@ -5,8 +5,8 @@ import pytest
 pytest.importorskip("cuda.bindings")
 pytest.importorskip("cryptography")
 
+import ren
 from ren.dtype import dtypes
-from ren.device import Device
 from ren.poly import Poly
 from ren.polydist import DiscreteGaussian, SparseTernary, Ternary, UniformBounded, UniformModQ
 from ren.random import ChaChaRng
@@ -51,16 +51,6 @@ def test_random_polynomial_matches_python(cuda_device, dtype, dist):
 
 
 @pytest.mark.requires_cuda
-def test_default_rng_must_match_backend_device(cuda_device):
-    seed = bytes(range(ChaChaRng.seed_size))
-
-    with pytest.raises(ValueError, match="RNG device mismatch"):
-        cuda_device.set_default_rng(ChaChaRng("python", seed))
-    with pytest.raises(ValueError, match="RNG device mismatch"):
-        Device["python"].set_default_rng(ChaChaRng(cuda_device.device, seed))
-
-
-@pytest.mark.requires_cuda
 def test_uniform_bounded_rejects_values_that_overflow_signed_cuda_arithmetic(cuda_device):
     ring = mixed_prime_ring(64, dtype=dtypes.uint32)
     poly = Poly.rand(UniformBounded(ring.n, 1 << 62), ring, rng=ChaChaRng(cuda_device.device, bytes(range(ChaChaRng.seed_size))))
@@ -78,6 +68,19 @@ def test_discrete_gaussian_rejects_coefficients_outside_signed_int128():
 
 
 @pytest.mark.requires_cuda
+def test_seed_assigns_streams_in_order_of_first_use(cuda_device):
+    ring = mixed_prime_ring(64)
+
+    def draw(first, second):
+        ren.random.seed(42)
+        return [Poly.uniform(ring, device=d).tolist() for d in (first, second, first)]
+
+    draws = draw("python", cuda_device.device)
+    assert draws[0] != draws[1]
+    assert draws == draw(cuda_device.device, "python")
+
+
+@pytest.mark.requires_cuda
 def test_public_key_and_rerandomization_match_python(cuda_device):
     ring = mixed_prime_ring(64, dtype=dtypes.uint32)
     highest_moduli = ring.moduli[:4]
@@ -90,21 +93,26 @@ def test_public_key_and_rerandomization_match_python(cuda_device):
         log_range=0,
         security=None,
     )
-    seed = bytes(range(ChaChaRng.seed_size))
-    python_keys = CKKSKeySet.generate(params, rng=ChaChaRng("python", seed)).realize()
-    cuda_keys = CKKSKeySet.generate(params, rng=ChaChaRng(cuda_device.device, seed)).realize()
+
+    def generate(device):
+        ren.random.seed(42)
+        return CKKSKeySet.generate(params, device=device).realize()
+
+    python_keys = generate("python")
+    cuda_keys = generate(cuda_device.device)
 
     assert python_keys.pk is not None
     assert cuda_keys.pk is not None
     assert list(python_keys.pk.ct.a) == list(cuda_keys.pk.ct.a)
     assert list(python_keys.pk.ct.b) == list(cuda_keys.pk.ct.b)
 
-    rerandomization_seed = bytes(reversed(range(ChaChaRng.seed_size)))
     with python_keys.context():
+        ren.random.seed(43)
         ct = Ciphertext.zero(level=0)
-        python_ct = ct.rerandomize(rng=ChaChaRng("python", rerandomization_seed))
+        python_ct = ct.rerandomize()
     with cuda_keys.context():
-        cuda_ct = ct.to(cuda_device.device).rerandomize(rng=ChaChaRng(cuda_device.device, rerandomization_seed))
+        ren.random.seed(43)
+        cuda_ct = ct.to(cuda_device.device).rerandomize()
 
     assert list(python_ct.a) == list(cuda_ct.a)
     assert list(python_ct.b) == list(cuda_ct.b)
