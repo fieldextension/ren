@@ -63,7 +63,7 @@ def _split_store(store: Node) -> Node | None:
     bindings: dict[Node, tuple[Node, Node]] = {}
     add_buffer(bindings, out_buf)
 
-    lowered = rewrite(store, lower_ops(store.device) + _parameterize(bindings), bottom_up=True)
+    lowered = rewrite(store, lower_ops + _parameterize(bindings), bottom_up=True)
     stored, target_base = lowered.src[1].base, lowered.src[0].base
     inputs = [dep for _, dep in bindings.values()]
     if stored.op is Op.RANDOM:

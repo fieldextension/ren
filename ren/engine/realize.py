@@ -1,5 +1,6 @@
 from collections import deque
 from collections.abc import Callable, Sequence
+from functools import cache
 from typing import Any, Protocol
 
 from ren.backend import GraphRunner
@@ -96,9 +97,38 @@ def bind_extern(node: Node, bindings: Sequence[Node]) -> Node | None:
     return bindings[i]
 
 
+@cache
+def _bind_table(table: Node, device: str) -> Node:
+    """Share each table across calls and independent links on the same device."""
+    data = memoryview(table.arg)
+    buf = Buffer(device, data.nbytes)
+    if device == "python":
+        buf.allocate(opaque=data)
+    else:
+        buf.copyin(data)
+    return Node.from_buffer(buf, table.dtype)
+
+
 def link_linear(linear: Node, bindings: Sequence[Node] = ()) -> Node:
-    """Bind external storage and give each arena its own buffer."""
-    return linear.map(lambda n: bind_alloc(n) if n.op is Op.ALLOC else bind_extern(n, bindings))
+    """Bind externals and arenas once per link, and tables on each consuming device."""
+    allocate = cache(bind_alloc)
+
+    @cache
+    def operand(src: Node, device: str) -> Node:
+        def bind(node: Node) -> Node | None:
+            if node.op is Op.ALLOC:
+                return allocate(node)
+            if node.op is Op.TABLE:
+                return _bind_table(node, device)
+            return bind_extern(node, bindings)
+
+        return src.map(bind)
+
+    calls = []
+    for call in linear.src:
+        device = call.device
+        calls.append(call.body.call(*(operand(src, device) for src in call.inputs)))
+    return Node.linear(*calls)
 
 
 def make_graph(linear: Node, bindings: list[Buffer]) -> GraphRunner | None:

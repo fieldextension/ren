@@ -10,13 +10,11 @@ from ren.backends.cuda.kernels import load_kernel
 from ren.backends.cuda.ntt import _build_merge_ntt_schedule
 from ren.buffer import Buffer
 from ren.dtype import dtypes
-from ren.engine.codegen import lower_calls
-from ren.engine.realize import call_args, link_linear, resolve_buffer
+from ren.engine.realize import call_args, compile_linear, link_linear, resolve_buffer
 from ren.poly import Poly
 from ren.ir import Op
 from ren.ir.node import KernelInfo, Node, ParamArg
 from ren.ring import RingSpec
-from ren.tables import Tables
 from tests.utils import _ring
 
 
@@ -67,7 +65,7 @@ def test_ntt_matches_merge_and_roundtrip(cuda_device: CUDABackend, n, moduli, dt
 
     def phases(op):
         body = Node.sink(output.store(Node(op, dtype, (slot,)))).replace(arg=KernelInfo(backend.device, ring))
-        calls = lower_calls(Node(Op.LINEAR, src=(body.call(slot, output),))).src
+        calls = link_linear(compile_linear(Node.linear(body.call(slot, output)))).src
         return [(backend.make_kernel(call.body), call) for call in calls]
 
     launches = phases(Op.INTT if inverse else Op.NTT)
@@ -138,20 +136,6 @@ def test_ntt_matches_merge_and_roundtrip(cuda_device: CUDABackend, n, moduli, dt
     run(recovery[0], 1, 3)
     run(recovery[1], 3, 3)
     np.testing.assert_array_equal(read(3), data.ravel())
-
-
-@pytest.mark.requires_cuda
-def test_ntt_binds_current_tables_after_clear(cuda_device: CUDABackend):
-    device, ring = cuda_device.device, _ring(16, [31, 31])
-    source, out = (Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, device)) for i in range(2))
-    body = Node.sink(out.store(Node(Op.NTT, ring.dtype, (source,)))).replace(arg=KernelInfo(device, ring))
-    linear = Node(Op.LINEAR, src=(body.call(source, out),))
-
-    for _ in range(2):
-        primes = Tables(device).ring(ring).primes
-        (call,) = lower_calls(linear).src
-        assert primes in call.inputs
-        Tables.clear(device)
 
 
 @pytest.mark.requires_cuda

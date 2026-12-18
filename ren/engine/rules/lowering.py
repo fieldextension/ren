@@ -1,16 +1,16 @@
-from ren.engine.pattern import RuleSet, pat, rules
+from ren.engine.pattern import pat, rules
 from ren.ir import Op
 from ren.ir.node import Node
 from ren.ring import Domain
 from ren.dtype import dtypes
-from ren.tables import Tables
+from ren import tables
 
 
-def _lower_rotate(n: Node, x: Node, device: str) -> Node:
+def _lower_rotate(n: Node, x: Node) -> Node:
     """Expand ROTATE to multiply by rotation factors."""
     ring = n.ring
     assert ring is not None, "lower_rotate expects ring"
-    factors = Tables(device).ring(ring).get_rotation_factors(n.arg)
+    factors = tables.ring(ring).rotation_factors(n.arg)
     return x * factors.as_ring(ring, Domain.NTT)
 
 
@@ -73,15 +73,11 @@ def _lower_quotient_store(target: Node, conversion: Node, x: Node) -> Node | Non
     return target.index(idx).store(value.as_ring(dst, x.domain))
 
 
-def lower_ops(device: str) -> RuleSet:
-    """Lower ring operations for the destination device.
-    In NTT form, ROTATE(x, k) becomes x * rotation_factors[k]. AUTOMORPHISM writes to permuted indices.
-    """
-    return rules([
-        (pat.n(Op.ROTATE, pat.x), lambda n, x: _lower_rotate(n, x, device)),
-        (pat.n(Op.STORE, (pat.target, pat.auto(Op.AUTOMORPHISM, pat.x))), _lower_automorphism_store),
-        (pat.target.store(pat.conversion(Op.TO_RING, pat.x)), _lower_quotient_store),
-    ])
+lower_ops = rules([
+    (pat.n(Op.ROTATE, pat.x), _lower_rotate),
+    (pat.n(Op.STORE, (pat.target, pat.auto(Op.AUTOMORPHISM, pat.x))), _lower_automorphism_store),
+    (pat.target.store(pat.conversion(Op.TO_RING, pat.x)), _lower_quotient_store),
+])
 
 
 # KernelInfo carries the modulus once polynomial lowering has finished.

@@ -3,7 +3,7 @@ from ren.dtype import dtypes
 from ren.engine.pattern import rules
 from ren.ir import Node, Op
 from ren.ring import RingSpec
-from ren.tables import Tables
+from ren import tables
 
 from .kernels import load_kernel
 
@@ -22,7 +22,7 @@ def _source(ring: RingSpec, filename: str) -> str:
 
 def _lower_ntt(kernel: Node, out: Node, node: Node) -> Node:
     ring = kernel.arg.ring
-    rt = Tables(kernel.arg.device).ring(ring)
+    rt = tables.ring(ring)
     source = _source(ring, "ntt.c")
     if node.op is Op.NTT:
         return Node.linear(program(source, "ren_ntt", (node.src[0], out, rt.primes, rt.mont_p_inv, rt.ntt_psis), outs=(1,)))

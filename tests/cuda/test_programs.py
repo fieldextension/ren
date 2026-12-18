@@ -18,7 +18,6 @@ from ren.ir.node import KernelInfo, ParamArg, ToRingArg, ToRnsArg
 from ren.ir.call import kernel_params
 from ren.polydist import DiscreteGaussian, SparseTernary, Ternary, UniformBounded, UniformModQ
 from ren.ring import Domain, Residue, RingSpec
-from ren.tables import Tables
 from tests.cuda.program_signature import assert_matches_signature
 from ren.poly import Poly
 from tests.utils import _ring, render_cuda, schedule_for
@@ -28,9 +27,7 @@ RING = _ring(N, [31, 31, 31, 31])
 
 
 @pytest.fixture
-def python_tables(monkeypatch):
-    """Use Python buffers for the tables that lowering looks up on cuda:0."""
-    monkeypatch.setitem(Tables._instances, "cuda:0", Tables("python"))
+def cuda_renderer(monkeypatch):
     backend = Mock(call_lowering=lowering.call_lowering("sm_120"), renderer=CUDARenderer())
     monkeypatch.setitem(Device._backends, "cuda:0", backend)
 
@@ -103,7 +100,7 @@ def _lower(body: Node) -> tuple[Node, ...]:
 
 
 @pytest.mark.parametrize("target,mode", [(RING[:3], Residue.BALANCED), (RING[2:], Residue.NONNEGATIVE)], ids=["prefix", "base_change"])
-def test_to_ring_generates_one_thread_per_coefficient(target, mode, python_tables):
+def test_to_ring_generates_one_thread_per_coefficient(target, mode, cuda_renderer):
     ring = RING[:2]
     body = _specialized(Op.TO_RING, ring, arg=ToRingArg(target, mode), out_size=target.storage_size)
     (call,) = _lower(body)
@@ -116,7 +113,7 @@ def test_to_ring_generates_one_thread_per_coefficient(target, mode, python_table
     assert_matches_signature(call)
 
 
-def test_to_rns_generates_one_thread_per_residue(python_tables):
+def test_to_rns_generates_one_thread_per_residue(cuda_renderer):
     ring = RING[:2]
     body = _specialized(Op.TO_RNS, ring, arg=ToRnsArg(ring, 3), in_dtype=dtypes.uint32, in_size=N * 3)
     (call,) = _lower(body)
@@ -127,7 +124,7 @@ def test_to_rns_generates_one_thread_per_residue(python_tables):
 
 
 @pytest.mark.parametrize("case", CASES)
-def test_lowered_program_matches_kernel_signature(case, python_tables):
+def test_lowered_program_matches_kernel_signature(case, cuda_renderer):
     body, name, threads, out = CASES[case]
     (call,) = _lower(body)
     info = call.body.arg
@@ -140,7 +137,7 @@ def test_lowered_program_matches_kernel_signature(case, python_tables):
     assert_matches_signature(call)
 
 
-def test_lowered_rescale_binds_caller_operands(python_tables):
+def test_lowered_rescale_binds_caller_operands(cuda_renderer):
     body = CASES["rescale_quotient"][0]
     out, source = kernel_params(body.toposort())
     args = [(Node.param(i, out), Node.param(i + 1, source)) for i in (4, 6)]
@@ -149,7 +146,7 @@ def test_lowered_rescale_binds_caller_operands(python_tables):
 
 
 @pytest.mark.parametrize("body", [_generated(), _specialized(Op.NTT, RING[:2])], ids=["generated", "ntt"])
-def test_profile_uses_kernel_entry_point(body, monkeypatch, python_tables):
+def test_profile_uses_kernel_entry_point(body, monkeypatch, cuda_renderer):
     events = []
     monkeypatch.setattr(prof, "cpu_events", events)
     with Context(PROFILE=1):

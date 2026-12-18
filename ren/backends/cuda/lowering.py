@@ -1,11 +1,12 @@
-from functools import partial
+from array import array
+from functools import cache, partial
 
+from ren import tables
 from ren.backends.lowering import program, specialized
 from ren.dtype import DType, dtypes
 from ren.engine.pattern import RuleSet, rules
 from ren.ir import Node, Op
 from ren.polydist import DiscreteGaussian, SparseTernary, Ternary, UniformBounded, UniformModQ
-from ren.tables import Tables
 
 from .kernels import load_kernel
 from .ntt import _build_merge_ntt_schedule, _build_radix8_ntt_schedule
@@ -30,7 +31,6 @@ def _validate_chacha_blocks(blocks: int) -> None:
 
 def _lower_ntt(kernel: Node, out: Node, node: Node, *, arch: str) -> Node:
     """Read the input in the first NTT phase and run later phases in place on the output."""
-    tables = Tables(kernel.arg.device)
     ring = kernel.arg.ring
     src = node.src[0]
     rt = tables.ring(ring)
@@ -52,7 +52,6 @@ def _lower_ntt(kernel: Node, out: Node, node: Node, *, arch: str) -> Node:
 
 
 def _lower_random(kernel: Node, out: Node, node: Node) -> Node:
-    tables = Tables(kernel.arg.device)
     ring = kernel.arg.ring
     key, stream_id = node.src
     rt = tables.ring(ring)
@@ -70,14 +69,14 @@ def _lower_random(kernel: Node, out: Node, node: Node) -> Node:
     montgomery = (rt.primes, rt.mont_p_inv, rt.mont_r2)
     match node.arg:
         case DiscreteGaussian(stdev=stdev):
-            if tables.dists.gaussian_max_coefficient(stdev) >= 1 << 127:
+            gaussian = tables.discrete_gaussian(stdev)
+            if gaussian.max_coefficient >= 1 << 127:
                 raise ValueError("Gaussian coefficient exceeds the signed 128-bit CUDA range")
-            plan = tables.dists.discrete_gaussian(stdev)
-            sample_dtype = plan.base_sample_dtype
-            combination = plan.sample_combination_table
+            sample_dtype = gaussian.base_sample_dtype
+            combination = gaussian.sample_combination_table
             if combination is None:
                 _validate_chacha_blocks(n)
-                args = (out, key, *montgomery, stream_id, plan.base_sampler_table, _u64(n), _u64(num_primes))
+                args = (out, key, *montgomery, stream_id, gaussian.base_sampler_table, _u64(n), _u64(num_primes))
                 return Node.linear(program(source, sampler_name("ren_random_sample", sample_dtype), args, outs=(0,), threads=n))
             _validate_chacha_blocks(n << (combination.size - 1))
             # The kernel uses warp shuffle to combine base samples, so it can't use more
@@ -86,7 +85,7 @@ def _lower_random(kernel: Node, out: Node, node: Node) -> Node:
                 raise ValueError("Number of merge steps must be between 1 and 6")
             # Block size 128 is usually a decent choice, haven't actually profiled
             block = (1 << (combination.size - 1), 1 << (8 - combination.size))
-            args = (out, key, *montgomery, stream_id, plan.base_sampler_table, combination, _u64(n), _u64(num_primes), _u64(combination.size))
+            args = (out, key, *montgomery, stream_id, gaussian.base_sampler_table, combination, _u64(n), _u64(num_primes), _u64(combination.size))
             name = sampler_name("ren_random_large_discrete_gaussian", sample_dtype)
             return Node.linear(program(source, name, args, outs=(0,), global_size=((n + block[1] - 1) // block[1],), local_size=block))
         case SparseTernary(h=h):
@@ -107,21 +106,27 @@ def _lower_random(kernel: Node, out: Node, node: Node) -> Node:
             raise NotImplementedError(f"Unsupported distribution: {node.arg}")
 
 
+@cache
+def _indices(positions: tuple[int | None, ...]) -> Node:
+    # The mixed rescale kernel uses UINT32_MAX for destination-only primes.
+    return Node.table(dtypes.uint32, array("I", (i if i is not None else 0xFFFFFFFF for i in positions)).tobytes())
+
+
 def _lower_rescale(kernel: Node, out: Node, node: Node) -> Node:
-    tables = Tables(kernel.arg.device)
     src_ring, dst_ring = kernel.arg.ring, node.arg
     src_rt, dst_rt = tables.ring(src_ring), tables.ring(dst_ring)
     rescale = tables.rescale(src_ring, dst_ring)
+    change = rescale.base_change
     mont = (src_rt.primes, dst_rt.primes, src_rt.mont_p_inv, dst_rt.mont_p_inv)
-    indices = (rescale.removed_src_indices, rescale.dst_src_indices)
-    factors = (rescale.inv_src, rescale.mi_r2_scaled, rescale.prod_r2_scaled, rescale.inv_prod_mont)
+    indices = (_indices(rescale.removed_src_indices), _indices(rescale.dst_src_indices))
+    factors = (change.inv_src, change.mi_r2_scaled, change.prod_r2_scaled, rescale.inv_prod_mont)
     args: tuple[Node, ...] = (node.src[0], out, _u64(src_ring.n), *mont, *indices, *factors)
     if dst_ring.is_quotient_of(src_ring):
         name = "ren_rescale_quotient"
     else:
         name = "ren_rescale_mixed"
         args += (rescale.added_prod_removed_mont, rescale.added_prod_dst_mont)
-    name = _tpl(name, src_ring.dtype.name, f"{rescale.removed_src_indices.size}ULL", f"{len(dst_ring.moduli)}ULL")
+    name = _tpl(name, src_ring.dtype.name, f"{len(rescale.removed_src_indices)}ULL", f"{len(dst_ring.moduli)}ULL")
     return Node.linear(program(load_kernel("rescale.cu"), name, args, outs=(1,), threads=src_ring.n))
 
 

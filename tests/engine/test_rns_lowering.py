@@ -10,7 +10,7 @@ from ren.ir import Node, Op
 from ren.ir.node import ToRnsArg, from_rns_limb_count
 from ren.poly import Poly
 from ren.ring import RingSpec
-from ren.tables import Tables
+from ren import tables
 from tests.utils import mixed_prime_ring, render_cuda, schedule_for
 
 
@@ -97,7 +97,7 @@ def test_rns_reads_its_tables_from_buffers_so_rings_of_one_shape_share_a_kernel(
         poly = Poly([1, -1] * (ring.n // 2), ring, device="python")
         linear = schedule_for(poly.node if op is Op.TO_RNS else poly.node.from_rns())
         call = lower_calls(linear).src[-1]
-        assert call.inputs[2] is Tables("python").ring(ring).primes
+        assert call.inputs[2] is tables.ring(ring).primes
         bodies.append(call.body)
     assert bodies[0] is bodies[1]
 
