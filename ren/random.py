@@ -1,11 +1,15 @@
-from collections.abc import Sequence
+from collections.abc import Generator, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from itertools import count
 import hashlib
 import hmac
 import os
 
 from ren.device import Device
 from ren.dtype import dtypes
-from ren.ir import Node
+from ren.engine.realize import capturing
+from ren.ir import Node, Op, ParamArg
 
 
 _DERIVE_DOMAIN = b"ren/chacha20/derive/v1"
@@ -15,13 +19,14 @@ class ChaChaRng:
     """Allocate an independent ChaCha20 stream to each random operation."""
 
     seed_size = 32
+    key_words = seed_size // dtypes.uint32.itemsize
 
     def __init__(self, device: str, seed: bytes):
         if len(seed) != self.seed_size:
             raise ValueError("Expected a 32-byte seed")
 
         self._seed = bytes(seed)
-        self.key = Node.new_buffer(device, 8, dtypes.uint32)
+        self.key = Node.new_buffer(device, self.key_words, dtypes.uint32)
         self.key.buffer.copyin(memoryview(self._seed))
         self._next_stream_id = 0
 
@@ -60,6 +65,7 @@ class ChaChaRng:
 
 _seed: int | None = None
 _generators: dict[str, ChaChaRng] = {}
+_export_streams = ContextVar[tuple[Node, Iterator[int]] | None]("export_streams", default=None)
 
 
 def seed(value: int | None = None) -> None:
@@ -85,3 +91,28 @@ def rng_from_int_seed(seed: int, device: str | None = None) -> ChaChaRng:
     device = Device.canonicalize(device)
     seed_bytes = hashlib.sha256(str(seed).encode()).digest()
     return ChaChaRng(device, seed_bytes)
+
+
+@contextmanager
+def runtime_seed(device: str, slot: int) -> Generator[Node]:
+    """Reserve stream IDs in draw order. The caller supplies a fresh key on each run."""
+    key = Node(Op.EXTERN, dtypes.uint32, arg=ParamArg(slot, ChaChaRng.key_words, Device.canonicalize(device)))
+    with _export_streams.set((key, count())):
+        yield key
+
+
+def reserve_stream(device: str | None, rng: ChaChaRng | None) -> tuple[Node, int]:
+    if (streams := _export_streams.get()) is not None:
+        key, ids = streams
+        if rng is not None:
+            raise ValueError("export requires the default random generator")
+        if device is not None and Device.canonicalize(device) != key.device:
+            raise ValueError(f"export requires random draws on {key.device}, got {device}")
+        return key, next(ids)
+    if capturing:
+        raise RuntimeError("Random number generation during jit capture is not supported")
+    if rng is None:
+        rng = global_rng(device)
+    elif device is not None:
+        raise TypeError("device and rng are mutually exclusive")
+    return rng.key, rng.reserve()

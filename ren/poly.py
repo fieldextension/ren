@@ -10,7 +10,7 @@ from ren.buffer import Buffer
 from ren.device import Device
 from ren.dtype import DType, dtypes, to_np_dtype
 from ren.prof import trace
-from ren.random import ChaChaRng, global_rng
+from ren.random import ChaChaRng, reserve_stream
 from ren.utils import disable_gc, unwrap
 from ren.engine.schedule import export, schedule
 from ren.engine.realize import bind_alloc, bind_extern, capturing, compile_linear, link_linear, run_linear
@@ -293,15 +293,10 @@ class Poly(OpMixin):
     @classmethod
     def rand(cls, dist: PolyDist, ring: RingSpec, *, device: str | None = None, rng: ChaChaRng | None = None) -> Poly:
         """Draw on the requested device or use the supplied generator's device."""
-        if capturing:
-            raise RuntimeError("Random number generation during jit capture is not supported")
         if dist.n != ring.n:
             raise ValueError(f"Ring degree mismatch: {ring.n} != {dist.n}")
-        if rng is None:
-            rng = global_rng(device)
-        elif device is not None:
-            raise TypeError("device and rng are mutually exclusive")
-        return cls(Node.random(dist, ring, rng.key, rng.reserve()))
+        key, stream_id = reserve_stream(device, rng)
+        return cls(Node.random(dist, ring, key, stream_id))
 
     @classmethod
     def const(cls, value: int, ring: RingSpec, device: str | None = None) -> Poly:
