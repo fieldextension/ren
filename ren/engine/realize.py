@@ -60,10 +60,14 @@ class _Capture(Protocol):
 capturing: list[_Capture] = []
 
 
-def compile_linear(linear: Node) -> Node:
+def prepare_linear(linear: Node) -> Node:
     """Lower scheduled calls and plan temporary storage without binding externals."""
     assert linear.op is Op.LINEAR
-    return compile_programs(plan_memory(lower_calls(linear)))
+    return plan_memory(lower_calls(linear))
+
+
+def compile_linear(linear: Node) -> Node:
+    return compile_programs(prepare_linear(linear))
 
 
 def _compile_call(call: Node) -> Node:

@@ -6,7 +6,7 @@ from typing import Any, Concatenate, Never, Self, overload
 from types import MethodType
 
 from ren.container import PolyContainer
-from ren.tree import Spec, replace
+from ren.tree import replace
 from ren.allocator import BufferSpec
 from ren.backend import GraphRunner
 from ren.buffer import Buffer
@@ -95,24 +95,30 @@ def _bound_outputs(linear: Node) -> Generator[Node]:
                 yield base
 
 
-def _parameterize(linear: Node, outputs: dict[Node, Node]) -> Node:
-    """Turn inputs and dynamic outputs into replay parameters.
+def _parameterize(linear: Node, outputs: list[Poly], input_count: int) -> tuple[Node, dict[Node, Node]]:
+    """Assign parameter slots to inputs and dynamic outputs.
 
     Mark private buffers as ALLOC so the planner can reuse their storage across realize() calls.
     """
+    written = set(_bound_outputs(linear)) if outputs else set()
+    params = {}
+    for p in outputs:
+        if (base := p.node.base) in written and base not in params:
+            params[base] = Node.param(input_count + len(params), base)
+
     live = Node.sink(*(p.node for p in list(_pending_polys))).toposort()
 
     def bind(n: Node) -> Node | None:
         if n.op is Op.EXTERN:
             return Node.param(n.arg.slot, n)
         if n.op is Op.BUFFER:
-            if n in outputs:
-                return outputs[n]
+            if n in params:
+                return params[n]
             if n not in live and not n.buffer.is_allocated():
                 return Node.alloc(n.device, n.size, n.dtype)
         return None
 
-    return linear.map(bind)
+    return linear.map(bind), params
 
 
 def _prepare_prune(linear: Node) -> Node:
@@ -136,18 +142,19 @@ def _prepare_prune(linear: Node) -> Node:
     return linear.replace(src=tuple(replay)).substitute(kept)
 
 
-def _copy_outputs(polys: list[Poly]) -> list[Poly] | None:
+def _copy_outputs[R](ret: R, polys: list[Poly]) -> tuple[R, list[Poly]]:
     """Copy returned inputs and views into buffers sized for the result."""
     copies: dict[Node, Poly] = {}
     for p in polys:
         if (base := p.node.base).op in {Op.EXTERN, Op.BUFFER_VIEW} and base not in copies:
             copies[base] = p.clone()
     if not copies:
-        return None
+        return ret, polys
 
     realize(*copies.values())
+    # Keep the map local so _parameterize can treat the storage behind temporary views as scratch.
     replacements = {p: Poly(copies[p.node.base].node.as_ring(p.ring, p.domain)) for p in dict.fromkeys(polys) if p.node.base in copies}
-    return [replacements.get(p, p) for p in polys]
+    return replace(ret, lambda p: replacements.get(p, p), leaf=Poly), [replacements.get(p, p) for p in polys]
 
 
 @dataclass(slots=True)
@@ -161,22 +168,19 @@ class _OutputPlan:
         return [Buffer(*spec).allocate() for spec in self.specs]
 
     @classmethod
-    def capture(cls, spec: Spec[Any], polys: list[Poly], linear: Node, input_count: int) -> tuple[_OutputPlan, dict[Node, Node]]:
-        written = set(_bound_outputs(linear))
-        params: dict[Node, Node] = {}
+    def capture(cls, ret: Any, params: dict[Node, Node]) -> _OutputPlan:
+        polys, spec = PolyContainer.flatten(ret)
         indices: dict[Poly, int] = {}
         positions = [indices.setdefault(p, len(indices)) for p in polys]
         initial: list[Poly | None] = [None] * len(indices)
         outputs: list[tuple[int, int, RingSpec, Domain]] = []
         for p, i in indices.items():
-            if (base := p.node.base) not in written:
+            if (base := p.node.base) not in params:
                 initial[i] = p
                 continue
             ring = p.ring
             if base.dtype is not ring.dtype or base.size != ring.storage_size:
                 raise ValueError(f"ren.jit: output storage does not match {ring}, got {base.size} elements of {base.dtype}")
-            if base not in params:
-                params[base] = Node.param(input_count + len(params), base)
             outputs.append((i, params[base].arg.slot, ring, unwrap(p.domain)))
 
         from_buffer = Poly._from_buffer
@@ -187,7 +191,7 @@ class _OutputPlan:
                 values[i] = from_buffer(bindings[slot], ring, domain)
             return spec.unflatten(values[i] for i in positions)
 
-        return cls(tuple((n.device, n.buffer.nbytes, n.buffer.options) for n in params), build), params
+        return cls(tuple((n.device, n.buffer.nbytes, n.buffer.options) for n in params), build)
 
 
 @dataclass(slots=True, eq=False, weakref_slot=True)
@@ -315,54 +319,27 @@ class jit[**P, R]:
         bound = linear.map(lambda n: bind_extern(n, bindings))
         self._calls.extend(bound.src)
 
-    def _capture(
-        self,
-        args: tuple,
-        kwargs: dict,
-        plan_key: tuple[tuple[ArgSpec, ...], Hashable, str | None],
-        input_bufs: list[Buffer],
-        frozen_scalars: tuple,
-        owner: object | None,
-    ) -> Any:
-        """Capture and build the replay plan for one argument specialization."""
-        if len(self._plans) >= MAX_PLANS:
-            raise RuntimeError(f"ren.jit: too many captured plans ({len(self._plans)})")
-        with trace("jit.capture"):
-            assert not capturing, "ren.jit: nested capture invariant violated"
-            self._calls: list[Node] = []
-            capturing.append(self)
-            try:
-                ret = self.fn(*args, **kwargs)
+    def capture(self, args: tuple, kwargs: dict, input_count: int) -> tuple[Node, R, dict[Node, Node]]:
+        """Run the function with symbolic inputs and record its kernel calls for replay or export."""
+        assert not capturing, "ren.jit: nested capture invariant violated"
+        self._calls: list[Node] = []
+        capturing.append(self)
+        try:
+            ret = self.fn(*args, **kwargs)
+            outputs = PolyContainer.polys(ret)
+            if not outputs:
+                raise TypeError("ren.jit: outputs must contain at least one Poly")
+            realize(*outputs)
+            ret, outputs = _copy_outputs(ret, outputs)
+            linear = Node.linear(*self._calls)
+        finally:
+            capturing.pop()
+            del self._calls
 
-                out_polys, output_spec = PolyContainer.flatten(ret)
-                if not out_polys:
-                    raise TypeError("ren.jit: outputs must contain at least one Poly")
-
-                realize(*out_polys)
-                if (copies := _copy_outputs(out_polys)) is not None:
-                    out_polys = copies
-                    ret = output_spec.unflatten(out_polys)
-                linear = Node.linear(*self._calls)
-            finally:
-                capturing.pop()
-                del self._calls
-
-            if self.prune:
-                linear = _prepare_prune(linear)
-
-            if self.static_output:
-                output_plan, params = _OutputPlan(specs=(), build=lambda _: ret), {}
-            else:
-                output_plan, params = _OutputPlan.capture(output_spec, out_polys, linear, len(input_bufs))
-
-            capture_bindings = input_bufs + [n.buffer for n in params]
-            linear = _parameterize(linear, params)
-            linear = link_linear(compile_linear(linear))
-
-            plan = CapturedPlan(linear, capture_bindings, output_plan, frozen_scalars, owner)
-            plan.run(capture_bindings)
-            self._plans[plan_key] = plan
-            return ret
+        if self.prune:
+            linear = _prepare_prune(linear)
+        linear, params = _parameterize(linear, [] if self.static_output else outputs, input_count)
+        return linear, ret, params
 
     @disable_gc()
     def __call__(self, /, *args: P.args, **kwargs: P.kwargs) -> R:
@@ -386,5 +363,16 @@ class jit[**P, R]:
                     f"jit freezes it at capture. Pass varying values as Poly arguments, or clear_jit() to re-capture."
                 )
             return plan.replay(input_bufs)
-        capture_args, capture_kwargs = _capture_inputs(args, kwargs, arg_polys, arg_specs)
-        return self._capture(capture_args, capture_kwargs, plan_key, input_bufs, scalars, owner)
+
+        if len(self._plans) >= MAX_PLANS:
+            raise RuntimeError(f"ren.jit: too many captured plans ({len(self._plans)})")
+        with trace("jit.capture"):
+            capture_args, capture_kwargs = _capture_inputs(args, kwargs, arg_polys, arg_specs)
+            linear, ret, params = self.capture(capture_args, capture_kwargs, len(input_bufs))
+            output_plan = _OutputPlan((), lambda _: ret) if self.static_output else _OutputPlan.capture(ret, params)
+            bindings = input_bufs + [n.buffer for n in params]
+            linear = link_linear(compile_linear(linear))
+            plan = CapturedPlan(linear, bindings, output_plan, scalars, owner)
+            plan.run(bindings)
+            self._plans[plan_key] = plan
+            return ret

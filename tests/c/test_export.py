@@ -1,0 +1,120 @@
+import shlex
+import shutil
+import subprocess
+
+import pytest
+
+import ren
+from ren.ckks import decrypt, encode, encrypt, keygen
+from ren.context import getenv
+from ren.device import Device
+from ren.ir import Node
+from ren.poly import Poly
+from tests.ckks.params import small_params
+from tests.utils import mixed_prime_ring
+
+
+CC = shlex.split(getenv("CC", "cc"))
+pytestmark = pytest.mark.skipif(shutil.which(CC[0]) is None, reason="requires a C compiler")
+
+
+def _build(tmp_path, fn, *args, outputs=1, **kwargs):
+    for name, source in ren.export(fn, *args, name="test", **kwargs).items():
+        (tmp_path / name).write_text(source)
+    inputs = len(ren.PolyContainer.polys(args, kwargs))
+    count = inputs + outputs
+    sizes = ", ".join(f"ren_test_slot{i}_bytes" for i in range(count))
+    (tmp_path / "caller.c").write_text(f"""
+#include "test.h"
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(void) {{
+  size_t sizes[] = {{{sizes}}};
+  void *slots[{count}], *scratch = malloc(ren_test_scratch_bytes);
+  for (int i = 0; i < {count}; i++) slots[i] = malloc(sizes[i]);
+  for (;;) {{
+    {" ".join(f"if (!fread(slots[{i}], sizes[{i}], 1, stdin)) return 0;" for i in range(inputs))}
+    ren_test(slots, scratch);
+    {" ".join(f"if (!fwrite(slots[{i}], sizes[{i}], 1, stdout)) return 1;" for i in range(inputs, count))}
+  }}
+}}
+""")
+    subprocess.run([*CC, "-std=c11", "-O2", "caller.c", "test.c", "-o", "caller"], cwd=tmp_path, check=True)
+
+    def run(data):
+        return subprocess.run(["./caller"], cwd=tmp_path, input=data, stdout=subprocess.PIPE, check=True).stdout
+
+    return run
+
+
+def test_decrypt(tmp_path):
+    def sample(message):
+        with Device.scope("python"):
+            keys = keygen(small_params())
+            assert keys.sk is not None
+            with keys.context():
+                return encrypt(encode([message], msg_bound=10)).realize(), keys.sk.realize()
+
+    ct, secret = sample(1)
+    run = _build(tmp_path, decrypt, ct, secret=secret)
+
+    data, expected = bytearray(), bytearray()
+    for message in (2, 3):
+        ct, secret = sample(message)
+        for p in (ct.a, ct.b, secret):
+            data.extend(p.tobytes())
+        expected.extend(decrypt(ct, secret=secret).m.tobytes())
+    assert run(data) == expected
+
+
+def test_multiple_ring_specializations(tmp_path):
+    ring = mixed_prime_ring(16)
+    x, y = (Poly(list(range(16)), r, device="python").realize() for r in (ring, ring[1:]))
+
+    def square_add(p):
+        return (p * p + p).realize().intt()
+
+    run = _build(tmp_path, lambda a, b: (square_add(a), square_add(b)), x, y, outputs=2)
+    expected = b"".join(square_add(p).tobytes() for p in (x, y))
+    assert run(x.tobytes() + y.tobytes()) == expected
+
+
+def test_view_of_temporary(tmp_path):
+    ring = mixed_prime_ring(16)
+    x = Poly(list(range(16)), ring).realize()
+    run = _build(tmp_path, lambda p: p.ntt().to_quotient_ring(ring[1:]), x)
+    assert run(x.tobytes()) == x.ntt().to_quotient_ring(ring[1:]).tobytes()
+
+
+def test_closed_over_buffer():
+    ring = mixed_prime_ring(16)
+    x = Poly(list(range(16)), ring, device="c").realize()
+    with pytest.raises(ValueError, match="explicit export arguments"):
+        ren.export(lambda arg: (arg + 1, x), x, name="closed")
+
+
+def test_precomputed_polynomial(tmp_path):
+    ring = mixed_prime_ring(16)
+    weight = Poly(list(range(16)), ring).ntt().realize()
+    fixed = Poly(Node.table(ring.dtype, weight.tobytes()).as_ring(ring, weight.domain))
+    x = Poly([2] * 16, ring, device="python").realize()
+    run = _build(tmp_path, lambda p: (p * fixed).intt(), x)
+    assert run(x.tobytes()) == (x * weight.to("python")).intt().tobytes()
+
+
+def test_link_two_exports(tmp_path):
+    x = Poly(list(range(16)), mixed_prime_ring(16), device="python")
+
+    def square(x):
+        return (x * x).intt()
+
+    def square_add(x):
+        return (x * x + x).intt()
+
+    for fn in (square, square_add):
+        for filename, source in ren.export(fn, x).items():
+            (tmp_path / filename).write_text(source)
+
+    (tmp_path / "main.c").write_text('#include "square.h"\n#include "square_add.h"\nint main(void) { return 0; }\n')
+    subprocess.run([*CC, "-std=c11", "main.c", "square.c", "square_add.c", "-o", "caller"], cwd=tmp_path, check=True)
