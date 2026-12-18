@@ -159,12 +159,22 @@ def run_kernel(ast: Node, bufs: Sequence[Buffer]) -> None:
     run_linear(link_linear(compile_linear(linear)))
 
 
+def cuda_function(backend, source: str, name: str):
+    """Load a raw CUDA test kernel without a scheduled call."""
+    from ren.backends.cuda.compiler import CUDACompiler
+    from ren.device import Device
+
+    compiler = Device.renderer_for(backend.device).compiler
+    assert isinstance(compiler, CUDACompiler)
+    return backend.function(*compiler.compile(source, name))
+
+
 def render_cuda(body: Node) -> str:
     """Return the generated CUDA source for a scheduled kernel."""
     from ren.backends.cuda.renderer import CUDARenderer
-    from ren.engine.codegen import to_program
+    from ren.engine.codegen import render_kernel
 
-    return to_program(body, CUDARenderer()).src[1].arg
+    return render_kernel(body, CUDARenderer("sm_120")).src[1].arg
 
 
 def eval_scalar(build: Callable[..., Node], columns: Sequence[Sequence[int]], dtype: DType, *, ring: RingSpec | None = None) -> list[int]:

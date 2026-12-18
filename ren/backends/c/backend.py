@@ -1,17 +1,15 @@
 import ctypes
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import cache
 import os
+import tempfile
 from typing import Any
 
 from ren.backend import Backend
 from ren.backends.python import PythonAllocator
 from ren.ir.node import Node
 from ren.random import ChaChaRng
-
-from . import lowering
-from .compiler import CCompiler
-from .renderer import CRenderer
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,13 +23,10 @@ class CProgram:
 
 
 class CBackend(Backend):
-    renderer = CRenderer()
-    call_lowering = lowering.call_lowering
     device = "c"
 
     def __init__(self) -> None:
         self._allocator = PythonAllocator()
-        self.compiler = CCompiler()
         self._make_kernel_cache: dict[Node, CProgram] = {}
         # We can't allocate buffers in the constructor, so set default rng lazily
         self._default_rng: ChaChaRng | None = None
@@ -48,12 +43,20 @@ class CBackend(Backend):
 
     def make_kernel(self, body: Node) -> CProgram:
         if (program := self._make_kernel_cache.get(body)) is None:
-            sink, source = body.src
-            func = getattr(self.compiler.compile(source.arg), sink.arg.name)
+            sink, _, binary = body.src
+            func = getattr(self._library(binary.arg), sink.arg.name)
             func.argtypes = [ctypes.c_void_p] * len(body.arg.params)
             func.restype = None
             program = self._make_kernel_cache[body] = CProgram(func)
         return program
+
+    @staticmethod
+    @cache
+    def _library(binary: bytes) -> ctypes.CDLL:
+        with tempfile.NamedTemporaryFile(suffix=".so") as f:
+            f.write(binary)
+            f.flush()
+            return ctypes.CDLL(f.name)
 
     def set_default_rng(self, rng: ChaChaRng):
         if not isinstance(rng, ChaChaRng):

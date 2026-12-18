@@ -60,8 +60,9 @@ class Op(IntEnum):
     AS_RING = auto()  # Metadata wrapper: attaches ring + domain without changing storage
     CALL = auto()  # Callable body and positional input/output bindings: src=(body, bindings...)
     LINEAR = auto()  # Ordered sequence of CALLs
-    PROGRAM = auto()  # Device kernel with sources (SINK, optional SOURCE) and launch metadata in ProgramInfo
-    SOURCE = auto()  # Rendered kernel source
+    PROGRAM = auto()  # SINK with launch metadata, followed by SOURCE and BINARY for compiled kernels
+    SOURCE = auto()  # Rendered or handwritten kernel source
+    BINARY = auto()  # Compiled kernel image, independent of the runtime context
     AFTER = auto()  # Dependency edge: AFTER(value, *deps) passes through value after deps complete
 
     # -- Randomness --

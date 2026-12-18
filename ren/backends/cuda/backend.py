@@ -9,16 +9,12 @@ from typing import Any, ClassVar
 from ren.backend import Backend
 from ren.context import DEBUG
 from ren.dtype import DType, dtypes
-from ren.ir import Op
 from ren.ir.node import Node
 from ren.random import ChaChaRng
 
-from . import api as cuda, lowering
+from . import api as cuda
 from .allocator import CUDAAllocator
-from .compiler import CUDACompiler
 from .graph import CUDAGraphRunner
-from .kernels import get_headers
-from .renderer import CUDARenderer
 
 
 _SCALAR_CTYPES: dict[DType, type[ctypes._SimpleCData]] = {dtypes.int32: ctypes.c_int, dtypes.uint64: ctypes.c_ulonglong}
@@ -46,7 +42,6 @@ class CUDAProgram:
 
 
 class CUDABackend(Backend):
-    renderer = CUDARenderer()
     arch: str
     device: str
     graph = CUDAGraphRunner
@@ -62,7 +57,6 @@ class CUDABackend(Backend):
         self.device_id = device_id
         self.cu_device = cuda.device_get(device_id)
         self.arch = cuda.get_arch(device_id)
-        self.compiler = CUDACompiler(self.arch, headers=get_headers())
         self.context = cuda.ctx_create(self.cu_device)
 
         cuda.ctx_set_current(self.context)
@@ -84,7 +78,6 @@ class CUDABackend(Backend):
         self._peer_event = cuda.event_create()
         self.sm_count = cuda.device_get_sm_count(device_id)
         self._allocator = CUDAAllocator(self)
-        self.call_lowering = lowering.call_lowering(self.arch)
         self._block_size_cache: dict[tuple, int] = {}
         self._make_kernel_cache: dict[Node, CUDAProgram] = {}
         # We can't allocate buffers in the constructor, so set default rng lazily
@@ -162,29 +155,19 @@ class CUDABackend(Backend):
 
     def make_kernel(self, body: Node) -> CUDAProgram:
         if (launch := self._make_kernel_cache.get(body)) is None:
-            if body.op is not Op.PROGRAM:
-                raise ValueError(f"CUDA runs PROGRAM bodies, got {body.op}; compile_linear lowers a scheduled LINEAR to them")
             info = body.arg
-            sink, source = body.src
-            func = self._compile(source.arg, sink.arg.name)
+            _, _, binary = body.src
+            func = self.function(*binary.arg)
             grid, block = self._launch_dims(func, info.threads, info.shared_mem) if info.threads else (info.global_size, info.local_size)
             argtypes = tuple(_SCALAR_CTYPES[p.dtype] if p.is_scalar_param else ctypes.c_void_p for p in info.params)
             launch = self._make_kernel_cache[body] = CUDAProgram(func, grid, block, info.shared_mem, self, argtypes)
         return launch
 
     @cache
-    def _compile(self, source: str, name: str) -> Any:
-        cubin, lowered_name = self.compiler.compile(source, f"&{name}")
-        # A module belongs to the context it is loaded into.
+    def function(self, cubin: bytes, name: bytes) -> Any:
+        """Load a compiled entry point into this device's CUDA context."""
         cuda.ctx_set_current(self.context)
-        func = cuda.module_get_function(cuda.module_load_data(cubin), lowered_name)
-
-        if DEBUG >= 1:
-            print(f"compiled kernel: name={name} lowered={lowered_name.decode()}")
-        if DEBUG >= 2:
-            print(source)
-
-        return func
+        return cuda.module_get_function(cuda.module_load_data(cubin), name)
 
 
 __all__ = ["CUDABackend"]

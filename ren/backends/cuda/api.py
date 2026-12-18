@@ -1,5 +1,4 @@
 from typing import Any, TypeGuard, overload
-from functools import cache
 
 from ctypes import c_void_p, addressof
 from cuda.bindings import driver as _drv, nvrtc as _nvrtc
@@ -71,11 +70,6 @@ def init(flags: int = 0) -> None:
     _check(_drv.cuInit(flags))
 
 
-@cache
-def nvrtc_version() -> tuple[int, int]:
-    return _check(_nvrtc.nvrtcVersion())
-
-
 def is_available() -> bool:
     """Whether a CUDA GPU and NVRTC are available, without creating a context."""
     try:
@@ -89,7 +83,7 @@ def is_available() -> bool:
     if not device_get_count():
         return False
     try:
-        nvrtc_version()
+        _check(_nvrtc.nvrtcVersion())
     except DynamicLibNotFoundError:
         return False
     return True
@@ -434,7 +428,6 @@ __all__ = [
     "CUDAError",
     "get_arch",
     "init",
-    "nvrtc_version",
     "is_available",
     "device_get",
     "device_get_count",

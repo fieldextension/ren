@@ -80,7 +80,7 @@ class KernelInfo:
 class ProgramInfo:
     """Launch metadata for a PROGRAM.
 
-    The SINK names the kernel. Compiled backends also attach the rendered SOURCE.
+    The SINK names the kernel. Compiled programs also carry their SOURCE and BINARY.
     Parameters select positional CALL operands in launch order.
     """
 

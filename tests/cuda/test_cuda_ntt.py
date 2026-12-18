@@ -15,7 +15,7 @@ from ren.poly import Poly
 from ren.ir import Op
 from ren.ir.node import KernelInfo, Node, ParamArg
 from ren.ring import RingSpec
-from tests.utils import _ring
+from tests.utils import _ring, cuda_function
 
 
 @pytest.mark.requires_cuda
@@ -59,7 +59,7 @@ def test_ntt_matches_merge_and_roundtrip(cuda_device: CUDABackend, n, moduli, dt
     source = load_kernel("ntt.cu")
     coeff_type = "unsigned int" if dtype is dtypes.uint32 else "unsigned long long"
     direction = "inverse" if inverse else "forward"
-    merge = backend._compile(source, f"ren_ntt_{direction}_merge<{coeff_type}>")
+    merge = cuda_function(backend, source, f"ren_ntt_{direction}_merge<{coeff_type}>")
     slot = Node(Op.PARAM, dtype, arg=ParamArg(0, ring.storage_size, backend.device))
     output = Node(Op.PARAM, dtype, arg=ParamArg(1, ring.storage_size, backend.device))
 
@@ -77,7 +77,7 @@ def test_ntt_matches_merge_and_roundtrip(cuda_device: CUDABackend, n, moduli, dt
     if use_radix8:
         for i, (phase, _) in enumerate(launches):
             name = f"ren_ntt_{direction}_radix8_phase{i}<{coeff_type},{str(lazy).lower()}>"
-            assert int(phase.func) == int(backend._compile(source, name))
+            assert int(phase.func) == int(cuda_function(backend, source, name))
         large, small = (phase1, phase0) if inverse else (phase0, phase1)
         grid, threads = (32, 256) if dtype is dtypes.uint32 else (64, 128)
         assert large.grid == (grid, 1, len(moduli)) and large.block == (threads, 1) and large.shared_mem == 8192

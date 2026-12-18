@@ -171,15 +171,19 @@ class PythonAllocator(Allocator[memoryview]):
 
 
 class PythonRenderer:
+    call_lowering = None
+    compiler = None
     supported_dtypes = frozenset({dtypes.bool, dtypes.index, dtypes.uint32, dtypes.uint64})
 
     def render(self, nodes: tuple[Node, ...]) -> None:
         return None
 
 
+renderer = PythonRenderer()
+
+
 class PythonBackend(Backend):
     device = "python"
-    renderer = PythonRenderer()
 
     def __init__(self) -> None:
         self._allocator = PythonAllocator()

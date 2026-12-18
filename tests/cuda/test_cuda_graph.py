@@ -17,12 +17,13 @@ from ren.backends.cuda.graph import CUDAGraphRunner
 from ren.buffer import Buffer
 from ren.context import Context
 from ren.dtype import dtypes
+from ren.engine.realize import compile_programs
 from ren.ir import Op
 from ren.ir.node import KernelInfo, Node, ParamArg, ProgramInfo
 from ren.poly import Poly
 from ren.ring import Domain
 
-from tests.utils import _ring, render_cuda
+from tests.utils import _ring, cuda_function, render_cuda
 
 
 def test_generated_kernel_name_is_stable():
@@ -46,7 +47,8 @@ def test_generated_kernel_name_is_stable():
 
 def _delay(backend: CUDABackend) -> int:
     cuda_api.ctx_set_current(backend.context)
-    delay = backend._compile(
+    delay = cuda_function(
+        backend,
         "__attribute__((global)) void delay() { unsigned long long start = clock64(); while (clock64() - start < 1000000000ULL) {} }",
         "delay",
     )
@@ -186,7 +188,7 @@ def test_cross_device_copies_release_source_before_destination_compute(dynamic):
 
     # Delay the second copy, then keep computing after both copies have finished.
     calls = (copy(left, a), compute(right, left, left, 100000000), copy(right, b), compute(output, left, right, 1000000000))
-    runner = CUDAGraphRunner(Node.linear(*calls), [inputs[0]])
+    runner = CUDAGraphRunner(compile_programs(Node.linear(*calls)), [inputs[0]])
     try:
         for iteration in range(3):
             src = inputs[iteration % 2] if dynamic else inputs[0]

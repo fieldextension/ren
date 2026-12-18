@@ -5,6 +5,9 @@ from ren.ir.ranges import iteration_size
 from ren.ir.node import Node
 from ren.renderer.cstyle import CStyleRenderer, cstyle_rules
 
+from .compiler import CCompiler
+from . import lowering
+
 
 _PRELUDE = """\
 #include <stdbool.h>
@@ -19,6 +22,8 @@ static inline unsigned long long ren_bitreverse64(unsigned long long x) {
 
 
 class CRenderer(CStyleRenderer):
+    compiler = CCompiler()
+    call_lowering = lowering.call_lowering
     supported_dtypes = frozenset({dtypes.bool, dtypes.index, dtypes.uint32, dtypes.uint64, dtypes.uint128})
     _rules = (
         rules([
@@ -39,3 +44,6 @@ class CRenderer(CStyleRenderer):
             "  }",
             "}\n",
         ])
+
+
+renderer = CRenderer()
