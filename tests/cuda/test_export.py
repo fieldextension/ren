@@ -1,0 +1,99 @@
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+
+import pytest
+
+import ren
+from ren.ckks import CKKSKeySet, decode, decrypt, encode, encrypt, keygen
+from ren.context import getenv
+from ren.device import Device
+from ren.poly import Poly
+from tests.ckks.params import small_params
+from tests.utils import mixed_prime_ring
+
+
+@pytest.mark.requires_cuda
+def test_export_rejects_random_draw_on_another_device():
+    def draw():
+        with Device.scope("python"):
+            return Poly.uniform(mixed_prime_ring(64))
+
+    with pytest.raises(ValueError, match="python"):
+        ren.export(draw, target=Device.DEFAULT)
+
+
+@pytest.mark.requires_cuda
+def test_standalone_encryption_and_decryption(tmp_path):
+    params = small_params()
+
+    def encrypt_message(pt, pk):
+        with CKKSKeySet(params, pk=pk).context():
+            return encrypt(pt)
+
+    def sample(message):
+        with Device.scope("python"):
+            keys = keygen(params)
+            assert keys.sk is not None and keys.pk is not None
+            with keys.context():
+                return encode([message], msg_bound=10, level=2).realize(), keys.pk.realize(), keys.sk.realize()
+
+    pt, pk, sk = sample(1)
+    ct = encrypt_message(pt, pk).realize()
+    device = Device.DEFAULT
+    files = ren.export(encrypt_message, pt, pk, target=device, name="encrypt")
+    files.update(ren.export(decrypt, ct, secret=sk, target=device))
+    for name, source in files.items():
+        (tmp_path / name).write_text(source)
+    (tmp_path / "caller.c").write_text("""
+#include "encrypt.h"
+#include "decrypt.h"
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(int argc, char **argv) {
+  ren_encrypt *enc;
+  ren_decrypt *dec;
+  int device = atoi(argv[1]);
+  if (ren_encrypt_create(device, &enc) || ren_decrypt_create(device, &dec)) return 1;
+  unsigned char m[ren_encrypt_input_0_bytes], pk_a[ren_encrypt_input_1_bytes], pk_b[ren_encrypt_input_2_bytes];
+  unsigned char a[ren_encrypt_output_0_bytes], b[ren_encrypt_output_1_bytes], sk[ren_decrypt_input_2_bytes], out[ren_decrypt_output_0_bytes];
+  unsigned char seed[ren_encrypt_seed_bytes];
+  while (fread(m, sizeof m, 1, stdin)) {
+    if (!fread(pk_a, sizeof pk_a, 1, stdin) || !fread(pk_b, sizeof pk_b, 1, stdin) || !fread(sk, sizeof sk, 1, stdin)) return 2;
+    if (!fread(seed, sizeof seed, 1, stdin)) return 2;
+    if (ren_encrypt_run(enc, (const void*[]){m, pk_a, pk_b}, seed, (void*[]){a, b})) return 3;
+    if (ren_decrypt_run(dec, (const void*[]){a, b, sk}, (void*[]){out})) return 4;
+    fwrite(a, sizeof a, 1, stdout);
+    fwrite(b, sizeof b, 1, stdout);
+    fwrite(out, sizeof out, 1, stdout);
+  }
+  ren_decrypt_destroy(dec);
+  ren_encrypt_destroy(enc);
+  return 0;
+}
+""")
+    nvcc = shutil.which("nvcc")
+    assert nvcc is not None
+    include = Path(nvcc).resolve().parents[1] / "include"
+    cc = shlex.split(getenv("CC", "cc"))
+    subprocess.run([*cc, "-std=c11", f"-I{include}", "caller.c", "encrypt.c", "decrypt.c", "-lcuda", "-o", "caller"], cwd=tmp_path, check=True)
+
+    # Reuse both handles across keys and vary the seed for the same message and public key.
+    first, second = sample(2), sample(3)
+    data, expected = bytearray(), bytearray()
+    for (pt, pk, sk), message in ((first, 2), (first, 2), (second, 3)):
+        for p in ren.PolyContainer.polys(pt, pk, sk):
+            data.extend(p.tobytes())
+        ren.random.seed()
+        data.extend(ren.random.global_rng("python").key.buffer.as_buffer())
+        ct = encrypt_message(pt, pk).realize()
+        with CKKSKeySet(params, sk=sk).context():
+            recovered = decrypt(ct)
+            assert decode(recovered, 1)[0] == pytest.approx(message)
+        for p in (ct.a, ct.b, recovered.m):
+            expected.extend(p.tobytes())
+
+    result = subprocess.run(["./caller", device.split(":")[1]], cwd=tmp_path, input=data, stdout=subprocess.PIPE, check=True)
+    assert result.stdout == expected

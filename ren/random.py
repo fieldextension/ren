@@ -106,7 +106,8 @@ def reserve_stream(device: str | None, rng: ChaChaRng | None) -> tuple[Node, int
         key, ids = streams
         if rng is not None:
             raise ValueError("export requires the default random generator")
-        if device is not None and Device.canonicalize(device) != key.device:
+        device = Device.canonicalize(device)
+        if device != key.device:
             raise ValueError(f"export requires random draws on {key.device}, got {device}")
         return key, next(ids)
     if capturing:
