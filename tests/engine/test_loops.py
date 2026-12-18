@@ -7,9 +7,9 @@ from ren.backends.c.compiler import CCompiler
 from ren.buffer import Buffer
 from ren.device import Device
 from ren.dtype import dtypes
-from ren.engine.codegen import to_program
+from ren.engine.codegen import linearize, to_program
 from ren.ir import Node, Op
-from ren.ir.call import get_output_slots, linearize
+from ren.ir.call import get_output_slots
 from ren.ir.node import KernelInfo, ParamArg
 from ren.ir.spec import validate_kernel
 from tests.utils import render_cuda, run_kernel
@@ -52,19 +52,20 @@ def test_single_work_item_without_a_global_index(device):
 
 
 def _triangular_sums(device, extent=128):
-    """Plane i of the output holds src * (1 + 2 + ... + (i + 1)), summed by an inner loop of i + 1 steps."""
+    """Compute src * (1 + ... + (i + 1)) for each plane, then scale the result by 1 and 2."""
     planes = 4
-    out, src = _param(0, planes * extent, dtypes.uint32, device), _param(1, extent, dtypes.uint32, device)
+    out, src = _param(0, 2 * planes * extent, dtypes.uint32, device), _param(1, extent, dtypes.uint32, device)
     idx, first = Node.gidx(extent), Node.const(0, dtypes.index)
     total = Node.register(0, 1, dtypes.uint32, device)
-    i = Node.range(planes, 0)
+    scale, i = Node.range(2, 0), Node.range(planes, 1)
     reset = total.after(i).index(first).store(Node.const(0, dtypes.uint32))
-    j = Node.range(i + 1, 1)
+    j = Node.range(i + 1, 2)
     running = total.after(reset, j).index(first)
     value = src.index(idx).load()
     summed = running.store(running.load() + value * (j + 1).cast(dtypes.uint32))
-    written = out.index(idx + i * extent).store(total.after(summed.end(j)).index(first).load())
-    return _sink(device, written.end(i)), {"i": i, "j": j, "reset": reset, "value": value, "summed": summed, "written": written}
+    result = total.after(summed.end(j)).index(first).load()
+    written = out.index(idx + (scale * planes + i) * extent).store(result * (scale + 1).cast(dtypes.uint32))
+    return _sink(device, written.end(i).end(scale)), {"i": i, "j": j, "reset": reset, "value": value, "summed": summed, "written": written}
 
 
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
@@ -91,8 +92,8 @@ def test_inner_loop_bound_follows_the_outer_variable(device):
     extent = 37
     kernel, _ = _triangular_sums(device, extent)
     source = np.arange(extent, dtype=np.uint64) + 1
-    result = _run(kernel, device, [4 * extent, extent], dtypes.uint32, source)
-    assert result.tolist() == [int(x) * (i + 1) * (i + 2) // 2 for i in range(4) for x in source]
+    result = _run(kernel, device, [8 * extent, extent], dtypes.uint32, source)
+    assert result.tolist() == [scale * int(x) * (i + 1) * (i + 2) // 2 for scale in (1, 2) for i in range(4) for x in source]
 
 
 def test_loop_store_behind_a_top_level_store_is_an_output(device):
@@ -152,8 +153,8 @@ def test_linearize_nests_loop_bodies_and_hoists_outer_values():
     kernel, nodes = _triangular_sums("python")
     order = linearize(kernel)
     at = {node: position for position, node in enumerate(order)}
-    assert [node.op for node in order if node.op in {Op.RANGE, Op.END}] == [Op.RANGE, Op.RANGE, Op.END, Op.END]
-    # The input word does not change between iterations, and the reset belongs to the outer loop only.
+    assert [node.op for node in order if node.op in {Op.RANGE, Op.END}] == [Op.RANGE] * 3 + [Op.END] * 3
+    # Read the input once and reset the sum before each plane.
     assert at[nodes["value"]] < at[nodes["i"]] < at[nodes["reset"]] < at[nodes["j"]] < at[nodes["summed"]] < at[nodes["written"]]
     assert order[-1] is kernel
 

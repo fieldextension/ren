@@ -7,7 +7,8 @@ from ren.dtype import dtypes
 from ren.engine.pattern import RuleSet, pat, rules
 from ren.ir.node import AddrSpace, KernelInfo, Node, ParamArg, ProgramInfo, ToRingArg, ToRnsArg, python_alu
 from ren.ir.op import GroupOp, Op
-from ren.ir.call import get_output_slots, iteration_size, linearize, loop_ranges, store_target
+from ren.ir.call import get_output_slots, store_target
+from ren.ir.ranges import iteration_size, range_scopes
 from ren.polydist import PolyDist
 from ren.ring import RingSpec
 
@@ -149,19 +150,27 @@ def _iterations(loops: Sequence[Node], env: dict[Node, int]) -> Iterator[dict[No
 
 def _validate_structure(nodes: Sequence[Node], extent: int) -> None:
     """Check loops, registers, and the planes written to shared or looped outputs."""
-    loops = [n for n in nodes if n.op is Op.RANGE]
-    position = {node: i for i, node in enumerate(linearize(nodes[-1]))} if loops else {}
-    ranges = loop_ranges(nodes) if loops else {}
+    ranges, ends = range_scopes(nodes)
+    if ranges[nodes[-1]]:
+        raise ValueError("kernel uses a RANGE that no END closes")
 
     def values(expr: Node, user: Node | None = None) -> list[int]:
         """Each value the expression takes over the iterations of the loops its user runs in."""
-        loops = sorted(ranges.get(expr if user is None else user, ()), key=position.__getitem__)
+        active = ranges[expr if user is None else user]
+        loops = sorted(active, key=ends.__getitem__, reverse=True)
         return [_evaluate(expr, env) for env in _iterations(loops, {})]
 
-    registers = [n for n in nodes if n.op is Op.BUFFER]
-    if len({loop.arg for loop in loops}) != len(loops) or len({reg.arg.slot for reg in registers}) != len(registers):
+    register_slots = []
+    for pos, node in enumerate(nodes):
+        if node.op is Op.BUFFER:
+            register_slots.append(node.arg.slot)
+        elif node.op is Op.END:
+            body, loop = node.src
+            if ends[loop] != pos or loop not in ranges[body]:
+                raise ValueError("END must close one active RANGE exactly once")
+    if len({loop.arg for loop in ends}) != len(ends) or len(set(register_slots)) != len(register_slots):
         raise ValueError("kernel requires one RANGE per loop id and one BUFFER per register slot")
-    for loop in loops:
+    for loop in ends:
         values(loop.src[0])
 
     # Two accesses to a register, one of them a STORE, need a dependency path between
@@ -169,7 +178,7 @@ def _validate_structure(nodes: Sequence[Node], extent: int) -> None:
     accesses: defaultdict[Node, list[Node]] = defaultdict(list)
     own: dict[Node, int] = {}
     reached: dict[Node, int] = {}  # Accesses a node depends on, as a set of their bits.
-    for node in nodes if registers else ():
+    for node in nodes if register_slots else ():
         seen = 0
         for i, source in enumerate(node.src):
             seen |= reached[source]
@@ -199,7 +208,7 @@ def _validate_structure(nodes: Sequence[Node], extent: int) -> None:
             written = values(offset, store) if gidx.op is Op.GIDX else None
         except ValueError:
             written = None
-        if ranges.get(store) or planes[buf]:
+        if ranges[store] or planes[buf]:
             checked.add(buf)
         planes[buf].extend(written if written is not None else [-1])
     for buf in checked:
@@ -248,6 +257,8 @@ def validate_kernel(nodes: Sequence[Node]) -> None:
         _validate_structure(nodes, extent)
     definitions = {s for n in nodes if n.op is Op.AFTER for s in n.src[1:]}
     for node in nodes:
+        if node.op is Op.GIDX and node.src[0].const_val != extent:
+            raise ValueError("a kernel must use the same GIDX size throughout")
         if node.op is Op.LOAD:
             buffer = node.src[0].src[0]
             if buffer.op is Op.PARAM and buffer.arg.slot in outputs:

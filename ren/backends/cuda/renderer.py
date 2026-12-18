@@ -1,7 +1,7 @@
 from ren.dtype import dtypes
 from ren.engine.pattern import pat, rules
 from ren.ir import Op
-from ren.ir.call import iteration_size
+from ren.ir.ranges import iteration_size
 from ren.ir.node import Node
 from ren.renderer.cstyle import CStyleRenderer, cstyle_rules
 
