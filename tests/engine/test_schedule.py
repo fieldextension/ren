@@ -15,8 +15,6 @@ from ren.polydist import Ternary
 from ren.ring import Domain, RingSpec
 from ren.ir.call import get_output_slots
 from ren.engine.schedule import export, schedule
-from ren.engine.pattern import rewrite
-from ren.engine.rules import analyze_ring_lowering, indexify, lower_ring
 from tests.utils import call_op, large_prime_ring, schedule_for
 
 
@@ -869,49 +867,39 @@ def test_nested_compute_views_use_relative_offsets(domain, decorate):
     assert result.tolist() == [a + b + c for a, b, c in zip(xs, ys, zs, strict=True)]
 
 
-def test_analyze_ring_lowering_tracks_growth_through_to_ring_views():
-    """
-    Regression: additive growth must propagate through TO_RING view nodes.
+def test_additions_across_quotient_views_do_not_overflow():
+    # A quotient view preserves the accumulated sum. Three large residues can overflow a uint32.
+    ring = large_prime_ring(4, dtypes.uint32)[:4]
+    acc = Poly([-1, 0, 0, 0], ring)
+    for i in range(1, 4):
+        acc = acc.to_quotient_ring(ring[i:]) + Poly([-i - 1, 0, 0, 0], ring[i:])
+    assert acc.tolist() == [ring[3:].q - 10, 0, 0, 0]
 
-    Without this, overflow analysis underestimates ADD chains that repeatedly
-    pass through view-level TO_RING, which can leave long unreduced ADD chains
-    in MOD_REDUCE kernels.
-    """
-    ring = large_prime_ring(4)
-    rings = [ring[:k] for k in range(len(ring.moduli), 9, -1)]  # 22 -> 10
 
-    src = Node.const(7).as_ring(ring, Domain.COEFF)
-    acc = src.to_ring(rings[1])
-    for r in rings[2:]:
-        # Force a view-level TO_RING boundary between additive steps.
-        acc = acc.to_ring(r)
-        term = src.to_ring(r)
-        acc = Node(Op.ADD, dtype=src.dtype, src=(acc, term))
-
-    analysis = analyze_ring_lowering(Node.sink(acc))
-
-    final_add = acc.base
-    assert final_add.op is Op.ADD
-    child_through_view = final_add.src[0].base
-    assert child_through_view.op is Op.TO_RING
-
-    assert (final_add, child_through_view) in analysis.overflow_add_reduce_edges, (
-        "Expected overflow analysis to mark ADD input flowing through TO_RING view."
-    )
+def test_scale_before_and_after_quotient_view():
+    ring = RingSpec(n=4, moduli=(17, 41, 73))
+    x = Poly([1, 0, 0, 0], ring) + Poly([2, 0, 0, 0], ring)
+    # Indexing makes the two terms identical after scalar factors have been lowered.
+    result = (3 * x).to_quotient_ring(ring[1:]) + 3 * x.to_quotient_ring(ring[1:])
+    assert result.tolist() == [18, 0, 0, 0]
 
 
 @pytest.mark.parametrize("dom", [Domain.NTT, Domain.COEFF])
-def test_indexify_view_over_lowered_constant(dom):
-    """Ring lowering keeps the constant's domain marker for quotient-view indexing."""
+def test_quotient_of_sum_with_polynomial_constant(dom):
     ring = large_prime_ring(8)
-    constant = Node.const(7).as_ring(ring, dom)
-    idx = Node.range(ring[2:4].storage_size, 0, AxisType.WEAK)
-    lowered = rewrite(constant, lower_ring(analyze_ring_lowering(constant), idx), bottom_up=True)
-    view = lowered.to_ring(ring[2:4])
-    indexed = rewrite(view, indexify(idx))
-    assert indexed.ring == ring[2:4]
-    assert indexed.domain is dom
-    assert all(n.op is not Op.TO_RING for n in indexed.toposort())
+    x = Poly(list(range(8)), ring)
+    if dom is Domain.NTT:
+        x = x.ntt()
+    result = (x.realize() + 7).to_quotient_ring(ring[2:4]).realize()
+    assert result.domain is dom
+    assert result.tolist() == [7, 1, 2, 3, 4, 5, 6, 7]
+
+
+def test_quotient_of_constant_after_ntt_cancellation():
+    ring = RingSpec(n=4, moduli=(17, 41, 73))
+    x = Poly([1, 2, 3, 4], ring).realize()
+    result = (x.ntt().intt() - x + 5).to_quotient_ring(ring[1:])
+    assert result.tolist() == [5, 0, 0, 0]
 
 
 @pytest.mark.parametrize("specialized", [False, True])

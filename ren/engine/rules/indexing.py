@@ -1,10 +1,6 @@
-from ren.dtype import dtypes
-from ren.engine.pattern import Gate, RuleSet, pat, rewrite, rules
-from ren.ir import Op
-from ren.ir.node import Node
-from ren.ir.op import GroupOp
-
-from .simplify import algebraic
+from ren.engine.pattern import pat, rules
+from ren.ir import AxisType, GroupOp, Node, Op
+from ren.ring import Domain
 
 
 def index_offset(node: Node, idx: Node, n: int) -> int | None:
@@ -17,49 +13,47 @@ def index_offset(node: Node, idx: Node, n: int) -> int | None:
     return offset if offset is not None and offset >= 0 and offset % n == 0 else None
 
 
-def _is_buffer_source(n: Node) -> bool:
-    return n.base.op in GroupOp.Defines or n.base.op is Op.BUFFER_VIEW
-
-
 def is_conversion_store_value(value: Node) -> bool:
     base = value.base
-    # View-only conversions over compute stay fused; real conversion boundaries
-    # become standalone kernels.
-    return base.op is Op.BUFFER_VIEW or (base.op in GroupOp.Conversion and (base.view_offset is None or base.has_buffer_identity))
+    # Quotient views stay fused with the expression that produces them.
+    return base.op in GroupOp.Conversion and base.view_offset is None
 
 
-def _index_view(view: Node, value: Node) -> Node | None:
-    # TODO: Lower quotient projections to explicit index mappings before this pass,
-    # shared by computed expressions and storage views.
-    offset = view.view_offset
-    if offset is None:
+def _index_const(value: Node, idx: Node) -> Node:
+    """A constant polynomial contributes at coefficient zero, or at every NTT coordinate."""
+    ring, domain = value.arg
+    reduced = value.src[0].mod_reduce(ring)
+    if domain is Domain.NTT:
+        return reduced
+    assert domain is Domain.COEFF
+    return (idx & (ring.n - 1)).eq(0).where(reduced, Node.const(0).mod_reduce(ring))
+
+
+def _read(value: Node, idx: Node) -> Node:
+    x = value.base
+    if x.op is Op.CONST:
+        return _index_const(value, idx) if value.op is Op.AS_RING else x
+    indexed = x.index(idx)
+    return indexed.load() if x.op is Op.PARAM else indexed
+
+
+def _add_range(target: Node, value: Node) -> Node | None:
+    # Conversions and samplers write whole buffers.
+    if value.base.op is Op.RANDOM or is_conversion_store_value(value):
         return None
-    if offset:
-        # Shift this consumer's reads; AFTER and STORE end the traversal.
-        shift_reads = rules([
-            (pat.source.index(pat.idx).load(), lambda source, idx: Gate(source.index(idx + offset).load())),
-            (pat.n({Op.AFTER, Op.STORE}), lambda n: Gate(n)),
-        ])
-        value = rewrite(value, shift_reads, bottom_up=True)
-    assert view.ring is not None and view.domain is not None, f"view semantics missing ring/domain for {view.op}"
-    return value.as_ring(view.ring, view.domain)
+    idx = Node.range(target.size, 0, AxisType.WEAK)
+    return target.index(idx).store(_read(value, idx)).end(idx)
 
 
-def indexify(idx: Node) -> RuleSet:
-    """Use the output index for elementwise reads and writes. Views shift reads into the source's index space."""
+def _index_view(view: Node, x: Node, idx: Node) -> Node | None:
+    if (offset := view.view_offset) is None:
+        return None
+    return _read(x, idx + offset)
 
-    def read(source: Node) -> Node:
-        return source.index(idx).load() if _is_buffer_source(source) else source
 
-    def index_store(target: Node, value: Node) -> Node | None:
-        # Conversions and samplers write whole buffers.
-        if value.base.op is Op.RANDOM or is_conversion_store_value(value):
-            return None
-        return target.index(idx).store(read(value)).end(idx)
-
-    return rules([
-        (pat.n(dtype=dtypes.index), lambda n: algebraic.match(n)),
-        (pat.target(Op.PARAM).unwrap(Op.AS_RING).store(pat.value), index_store),
-        (pat.view(Op.TO_RING, pat.value), _index_view),
-        (pat.node(GroupOp.Elementwise), lambda node: node.replace(src=tuple(read(source) for source in node.src))),
-    ])
+# Push each output index through the expression before stripping its ring.
+indexify = rules([
+    (pat.target(Op.PARAM).unwrap(Op.AS_RING).store(pat.value), _add_range),
+    (pat.view(Op.TO_RING, pat.x).index(pat.idx), _index_view),
+    (pat.n(GroupOp.Elementwise).index(pat.idx), lambda n, idx: n.replace(src=tuple(_read(s, idx) for s in n.src))),
+])

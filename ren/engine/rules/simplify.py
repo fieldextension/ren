@@ -42,6 +42,13 @@ def _order_operands(n: Node) -> Node | None:
     return None
 
 
+# Fold offsets without introducing new scalar factors after ring lowering.
+simple = fold + rules([
+    (pat.x * -1, lambda x: -x),
+    ((pat.x + pat.c1.const()) + pat.c2.const(), lambda x, c1, c2: x + (c1 + c2)),
+])
+
+
 # Algebraic simplification rules.
 #
 # Canonicalizes and simplifies arithmetic over the DAG:
@@ -57,7 +64,7 @@ def _order_operands(n: Node) -> Node | None:
 #       ADD                ADD
 #      /   \     ->        /   \
 #   MUL(x,2) x       MUL(x,3)  (term combination via x*2 + x -> x*3)
-algebraic = fold + rules([
+algebraic = simple + rules([
     # fold arithmetic constants before rules that create or reassociate them
     (pat.n({Op.ADD, Op.SUB, Op.MUL, Op.IDIV, Op.NEG, Op.MOD_REDUCE}, pat().const()), _fold_const),
     (pat.n(GroupOp.Commutative), _order_operands),
@@ -65,7 +72,6 @@ algebraic = fold + rules([
     (-pat.x + pat.y, lambda x, y: y - x),  # Also handles pat.x + -pat.y due to commutativity
     (0 - pat.y, lambda y: -y),
     (pat.x - pat.x, lambda x: 0),
-    (pat.x * -1, lambda x: -x),
     (-(-pat.x), lambda x: x),
     (-(pat.x - pat.y), lambda x, y: y - x),
     (pat.x - (-pat.y), lambda x, y: x + y),
@@ -90,7 +96,6 @@ algebraic = fold + rules([
     (pat.x - pat.x * pat.c1.const(), lambda x, c1: x * (1 - c1)),
     # pat.x + pat.x * pat.c1.const() is handled by pat.x * pat.c1.const() + pat.x due to commutativity
     # reassociate to fold constants
-    ((pat.x + pat.c1.const()) + pat.c2.const(), lambda x, c1, c2: x + (c1 + c2)),
     ((pat.x - pat.c1.const()) - pat.c2.const(), lambda x, c1, c2: x - (c1 + c2)),
     ((pat.x - pat.c1.const()) + pat.c2.const(), lambda x, c1, c2: x + (c2 - c1)),
     ((pat.x + pat.c1.const()) - pat.c2.const(), lambda x, c1, c2: x + (c1 - c2)),
