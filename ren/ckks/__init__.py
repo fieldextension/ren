@@ -10,6 +10,7 @@ from ren.ckks.ckks import (
     encrypt,
 )
 from ren.ckks.context import CKKSContext
+from ren.ckks.client import ClientLayout, export_client
 from ren.ckks.keys import CKKSKeySet, GaloisKeyRequest, PublicKey, generate_secret, keygen
 from ren.ckks.multiparty import (
     Dkg,
@@ -50,6 +51,8 @@ __all__ = [
     "decrypt",
     "partial_decrypt",
     "keygen",
+    "ClientLayout",
+    "export_client",
     "CKKSLevel",
     "CKKSTransition",
     "CKKSParams",

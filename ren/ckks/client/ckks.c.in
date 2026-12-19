@@ -1,0 +1,157 @@
+#include "${name}.h"
+#include "${name}_ops.h"
+
+#include <complex.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum { N = ${NAME}_N, SLOTS = ${NAME}_SLOTS, WORDS = $words };
+
+static const double scale = $scale;
+static const size_t key_offset = $key_offset;
+static const uint32_t half_q[WORDS] = {
+$half_q
+};
+
+struct ${name}_client {
+  ren_${name}_ops_encrypt *encrypt;
+  ren_${name}_ops_decrypt *decrypt;
+  double complex roots[N], work[SLOTS];
+  uint32_t words[WORDS * N];
+};
+
+void ${name}_client_destroy(${name}_client *client) {
+  if (!client) return;
+  ren_${name}_ops_decrypt_destroy(client->decrypt);
+  ren_${name}_ops_encrypt_destroy(client->encrypt);
+  free(client);
+}
+
+int ${name}_client_create(int device, ${name}_client **out) {
+  *out = NULL;
+  ${name}_client *client = calloc(1, sizeof(*client));
+  if (!client) return -1;
+  int status = ren_${name}_ops_encrypt_create(device, &client->encrypt);
+  if (!status) status = ren_${name}_ops_decrypt_create(device, &client->decrypt);
+  if (status) {
+    ${name}_client_destroy(client);
+    return status;
+  }
+  const double pi = acos(-1.0);
+  for (size_t i = 0; i < N; ++i) client->roots[i] = cexp(I * pi * i / N);
+  *out = client;
+  return 0;
+}
+
+static void *output_at(void *ctx, size_t slot, size_t bytes) {
+  return ((void **)ctx)[slot];
+}
+
+struct keygen_state {
+  void *keys[3];
+  ${name}_key_output eval;
+  size_t used;
+};
+
+static void *next_output(void *ctx, size_t slot, size_t bytes) {
+  struct keygen_state *out = ctx;
+  if (slot < 3) return out->keys[slot];
+  // Reserve both polynomials before writing the first half of a digit.
+  if ((slot - 3) % 2 == 0 && 2 * bytes > out->eval.capacity - out->used) {
+    if (out->eval.write(out->eval.ctx, out->eval.data, out->used)) return NULL;
+    out->used = 0;
+  }
+  unsigned char *dst = (unsigned char *)out->eval.data + out->used;
+  out->used += bytes;
+  return dst;
+}
+
+int ${name}_keygen(int device, const uint8_t seed[${NAME}_SEED_BYTES], ${name}_secret_key *secret, ${name}_public_key *pk, ${name}_key_output eval) {
+  if (eval.capacity < (eval.write ? ${NAME}_KEYGEN_BUFFER_BYTES : sizeof(${name}_evaluation_keys))) return -1;
+  ren_${name}_ops_keygen *keygen;
+  int status = ren_${name}_ops_keygen_create(device, &keygen);
+  if (status) return status;
+  struct keygen_state out = {.keys = {secret->data, pk->a, pk->b}, .eval = eval};
+  status = ren_${name}_ops_keygen_run(keygen, NULL, seed, next_output, &out);
+  ren_${name}_ops_keygen_destroy(keygen);
+  if (!status && eval.write && eval.write(eval.ctx, eval.data, out.used)) return -1;
+  return status;
+}
+
+// Unnormalized half-size transforms, as in ren.ckks.encoding.
+static void fft(${name}_client *client, int inverse) {
+  double complex *x = client->work;
+  for (size_t i = 1, j = 0; i < SLOTS; ++i) {
+    size_t bit = SLOTS / 2;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) {
+      double complex tmp = x[i];
+      x[i] = x[j];
+      x[j] = tmp;
+    }
+  }
+  for (size_t width = 2; width <= SLOTS; width *= 2) {
+    for (size_t j = 0; j < width / 2; ++j) {
+      double complex w = client->roots[2 * N * j / width];
+      if (!inverse) w = conj(w);
+      for (size_t i = j; i < SLOTS; i += width) {
+        double complex v = w * x[i + width / 2];
+        x[i + width / 2] = x[i] - v;
+        x[i] += v;
+      }
+    }
+  }
+}
+
+// Signed little-endian words stored with the coefficient index varying fastest.
+static int pack(double x, uint32_t *dst) {
+  if (!isfinite(x)) return -1;
+  double value = fabs(x);
+  int cmp = 0;
+  uint64_t carry = x < 0;
+  for (size_t i = 0; i < WORDS; ++i) {
+    uint32_t word = (uint32_t)fmod(value, 0x1p32);
+    if (word != half_q[i]) cmp = word < half_q[i] ? -1 : 1;
+    uint64_t part = x < 0 ? (uint64_t)(~word) + carry : word;
+    dst[i * N] = (uint32_t)part;
+    carry = part >> 32;
+    value = floor(value * 0x1p-32);
+  }
+  return value || cmp > 0 ? -1 : 0;
+}
+
+static double unpack(const uint32_t *src) {
+  double value = src[(WORDS - 1) * N] >> 31 ? -1.0 : 0.0;
+  for (size_t i = WORDS; i-- > 0;) value = value * 0x1p32 + src[i * N];
+  return value / scale;
+}
+
+int ${name}_encrypt(${name}_client *client, const ${name}_public_key *pk, const ${name}_slot *values, size_t count,
+                const uint8_t seed[${NAME}_SEED_BYTES], ${name}_ciphertext *out) {
+  if (count > SLOTS) return -1;
+  double complex *x = client->work;
+  memset(x, 0, sizeof(client->work));
+  // Slot i evaluates at the odd root with exponent 5^i mod 2N.
+  for (size_t i = 0, k = 1; i < count; ++i, k = (k * 5) % (2 * N)) x[k / 4] = values[i].re + I * values[i].im;
+  fft(client, 0);
+  for (size_t j = 0; j < SLOTS; ++j) {
+    double complex z = x[j] * conj(client->roots[j]) * (scale / SLOTS);
+    if (pack(nearbyint(creal(z)), client->words + j) || pack(nearbyint(cimag(z)), client->words + j + SLOTS)) return -1;
+  }
+  const void *inputs[] = {pk->a + key_offset, pk->b + key_offset, client->words};
+  return ren_${name}_ops_encrypt_run(client->encrypt, inputs, seed, output_at, (void *[]){out->a, out->b});
+}
+
+int ${name}_decrypt(${name}_client *client, const ${name}_secret_key *secret, const ${name}_ciphertext *in, ${name}_slot *values, size_t count) {
+  if (count > SLOTS) return -1;
+  const void *inputs[] = {in->a, in->b, secret->data + key_offset};
+  int status = ren_${name}_ops_decrypt_run(client->decrypt, inputs, output_at, (void *[]){client->words});
+  if (status) return status;
+  double complex *x = client->work;
+  for (size_t j = 0; j < SLOTS; ++j) x[j] = (unpack(client->words + j) + I * unpack(client->words + j + SLOTS)) * client->roots[j];
+  fft(client, 1);
+  for (size_t i = 0, k = 1; i < count; ++i, k = (k * 5) % (2 * N)) values[i] = (${name}_slot){creal(x[k / 4]), cimag(x[k / 4])};
+  return 0;
+}
