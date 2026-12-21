@@ -22,6 +22,7 @@ def _header(prefix: str, inputs: list[Node], outputs: list[Node], seed: Node | N
     if seed is not None:
         sizes += f"\n// Generate a fresh secret seed with a cryptographic RNG for each run.\n#define {prefix}_seed_bytes {_nbytes(seed)}"
     return f"""#pragma once
+#include <stddef.h>
 #ifdef __cplusplus
 extern "C" {{
 #endif
@@ -29,6 +30,8 @@ extern "C" {{
 typedef struct {prefix} {prefix};
 // Return zero on success. Each handle supports one synchronous run at a time.
 int {prefix}_create(int device, {prefix} **result);
+// next(ctx, slot, bytes) returns a writable host buffer or NULL to stop the run with -1.
+// Slots arrive in order starting at zero. The previous copy is complete when next is called again.
 {signature};
 void {prefix}_destroy({prefix} *s);
 #ifdef __cplusplus
@@ -39,7 +42,8 @@ void {prefix}_destroy({prefix} *s);
 
 def export_cuda(name: str, linear: Node, inputs: list[Node], outputs: list[Node], seed: Node | None) -> dict[str, str]:
     linear = compile_linear(linear)
-    buffers = [n for n in linear.toposort() if n.op in {Op.PARAM, Op.TABLE, Op.ALLOC}]
+    slots = {dst: i for i, dst in enumerate(outputs)}
+    buffers = [n for n in linear.toposort() if n.op in {Op.PARAM, Op.TABLE, Op.ALLOC} and n not in slots]
     pointers = {node: f"s->buffers[{i}]" for i, node in enumerate(buffers)}
     modules: dict[Node, int] = {}
     blocks: dict[tuple[Node, int], str] = {}
@@ -71,7 +75,10 @@ def export_cuda(name: str, linear: Node, inputs: list[Node], outputs: list[Node]
         body = call.body
         if body.op is Op.COPY:
             dst, src = call.inputs
-            run.append(f"cuMemcpyDtoD({address(dst)}, {address(src)}, {_nbytes(dst)})")
+            if dst in slots:
+                run.append(f"read_output(next, ctx, {slots[dst]}, {address(src)}, {_nbytes(dst)})")
+            else:
+                run.append(f"cuMemcpyDtoD({address(dst)}, {address(src)}, {_nbytes(dst)})")
             continue
         info, binary = body.arg, body.src[-1]
         if binary not in modules:
@@ -93,12 +100,10 @@ def export_cuda(name: str, linear: Node, inputs: list[Node], outputs: list[Node]
         values = c_args(call, lambda n: f"(CUdeviceptr){{{address(n)}}}")
         args = ", ".join(f"&{value}" for value in values)
         run.append(f"cuLaunchKernel({fn}, {dims}, {info.shared_mem}, NULL, (void*[]){{{args}}}, NULL)")
-    for i, out in enumerate(outputs):
-        run.append(f"cuMemcpyDtoH(outputs[{i}], {address(out)}, {_nbytes(out)})")
 
     prefix = f"ren_{name}"
     seed_arg = f", const unsigned char seed[{prefix}_seed_bytes]" if seed is not None else ""
-    signature = f"int {prefix}_run({prefix} *s, const void *const inputs[]{seed_arg}, void *const outputs[])"
+    signature = f"int {prefix}_run({prefix} *s, const void *const inputs[]{seed_arg}, void *(*next)(void *, size_t slot, size_t bytes), void *ctx)"
     source = Template(Path(__file__).with_name("export.c.in").read_text()).substitute(
         name=name,
         prefix=prefix,

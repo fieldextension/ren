@@ -20,12 +20,13 @@ def export(fn: Callable, /, *args, target: str = "c", name: str | None = None, *
     the desired dtype and element count. Other arguments are fixed at export time.
 
     Pass input buffers in the order returned by `tree.collect(args, kwargs, leaf=(Poly, Node))`.
-    Provide one buffer per distinct output. The header gives the sizes in bytes.
+    The header gives the size of each distinct output in bytes.
 
     For C, put the inputs first in `slots[]`, followed by the outputs. Pass
     the scratch buffer next, then the seed for randomized functions.
-    For CUDA, pass separate input and output arrays of host buffers.
-    Create a handle once and reuse it across runs.
+    For CUDA, create a reusable handle and pass an array of host inputs.
+    The output callback supplies writable host storage in slot order.
+    It can reuse the previous buffer or return NULL to stop.
 
     For randomized functions, supply a fresh secret 32-byte seed from a
     cryptographic random generator on every call. All functions start at
@@ -43,6 +44,11 @@ def export(fn: Callable, /, *args, target: str = "c", name: str | None = None, *
     else:
         raise ValueError(f"unsupported export target: {target}")
 
+    def call(*args, **kwargs):
+        outputs = PolyContainer.polys(fn(*args, **kwargs))
+        # Keep the compute device even when simplification folds an output to a constant.
+        return outputs if device == "c" else [Poly(p.node.bufferize(device).copy_to_device("python")) for p in outputs]
+
     inputs, spec = tree.extract((args, kwargs), leaf=(Poly, Node))
     realize(*(p for p in inputs if isinstance(p, Poly)))
     args_in = []
@@ -54,13 +60,18 @@ def export(fn: Callable, /, *args, target: str = "c", name: str | None = None, *
         examples.append(Poly(slot.as_ring(p.ring, p.domain)) if isinstance(p, Poly) else slot)
     with Device.scope(device), runtime_seed(device, len(inputs)) as seed:
         args, kwargs = spec.unflatten(examples)
-        linear, ret, params = jit(fn).capture(args, kwargs, len(inputs) + 1)
+        linear, ret, params = jit(call).capture(args, kwargs, len(inputs) + 1)
 
-    if any(call.device != device for call in linear.src):
-        raise ValueError("export requires all calls to run on the target device")
     nodes = linear.toposort()
-    if any(p.node.base not in params for p in PolyContainer.polys(ret)) or any(n.op is Op.BUFFER for n in nodes):
+    if any(p.node.base not in params for p in ret) or any(n.op is Op.BUFFER for n in nodes):
         raise ValueError("pass captured buffers as explicit export arguments")
 
+    outputs = list(params.values())
+    copies = [step for step in linear.src if step.device != device]
+    if any(step.body.op is not Op.COPY or step.inputs[1].device != device for step in copies):
+        raise ValueError("export requires all calls to run on the target device")
+    if [step.inputs[0] for step in copies] != ([] if device == "c" else outputs):
+        raise ValueError("export requires host copies in output order")
+
     key = Node.param(seed.arg.slot, seed)
-    return generate(name, linear, args_in, list(params.values()), key if key in nodes else None)
+    return generate(name, linear, args_in, outputs, key if key in nodes else None)
