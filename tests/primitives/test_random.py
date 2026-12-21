@@ -12,7 +12,7 @@ from ren.dtype import dtypes
 from ren.backends.python.random import _chacha_blocks, _reduce_uniform_blocks, _sample_one
 from ren.poly import Poly
 from ren.polydist import DiscreteGaussian, SparseTernary, Ternary, UniformBounded, UniformModQ
-from ren.random import ChaChaRng
+from ren.random import ChaChaRng, runtime_seed
 from tests.utils import mixed_prime_ring
 
 
@@ -73,6 +73,20 @@ def test_draws_keep_their_stream_when_realized_in_reverse_order():
     first, second = (Poly.uniform(ring, rng=rng) for _ in range(2))
     assert second.tolist() == expected[1]
     assert first.tolist() == expected[0]
+
+
+def test_export_reserves_streams_in_draw_order():
+    ring = mixed_prime_ring(64)
+    with runtime_seed(Device.DEFAULT, 0) as key:
+        first, second = Poly.uniform(ring), Poly.uniform(ring)
+    body, bindings = second.export(first)
+    linear = Poly.compile(body)
+
+    for seed in (bytes(range(32)), bytes(reversed(range(32)))):
+        rng = ChaChaRng(Device.DEFAULT, seed)
+        Poly.run(linear, tuple(rng.key if n is key else n for n in bindings))
+        assert first.tolist() == Poly.uniform(ring, rng=rng).tolist()
+        assert second.tolist() == Poly.uniform(ring, rng=rng).tolist()
 
 
 def test_chacha_rng_derivation_is_hierarchical_and_does_not_advance_parent():
