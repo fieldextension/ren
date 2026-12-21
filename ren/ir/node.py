@@ -14,7 +14,6 @@ from ren.dtype import DType, dtypes
 from ren.buffer import Buffer
 from ren.device import Device
 from ren.polydist import PolyDist
-from ren.random import ChaChaRng
 from ren.utils import CacheMeta, find_contiguous_subset
 from ren.ring import RingSpec, Domain, Residue
 from ren.mixin import ScalarMixin
@@ -185,12 +184,9 @@ class Node(ScalarMixin, metaclass=CacheMeta):
         return Node(Op.CONST, dtypes.weakint, arg=operator.index(val)).cast(dtype)
 
     @staticmethod
-    def random(dist: PolyDist, ring: RingSpec, rng: ChaChaRng) -> Node:
-        if dist.n != ring.n:
-            raise ValueError(f"Ring degree mismatch: {ring.n} != {dist.n}")
-        stream_id = rng.reserve()
+    def random(dist: PolyDist, ring: RingSpec, key: Node, stream_id: int) -> Node:
         arg = RandomArg(dist=dist, stream_id=stream_id)
-        return Node(Op.RANDOM, dtype=ring.dtype, src=(rng._key_node,), arg=arg).as_ring(ring, Domain.COEFF)
+        return Node(Op.RANDOM, dtype=ring.dtype, src=(key,), arg=arg).as_ring(ring, Domain.COEFF)
 
     @staticmethod
     def new_buffer(device: str, size: int, dtype: DType) -> Node:

@@ -1,6 +1,6 @@
 import pytest
 import random
-from ren.random import set_global_rng_seed
+import ren
 from ren.device import Device
 
 
@@ -61,4 +61,4 @@ def multi_gpu():
 def set_random_seed():
     seed_number = 42
     random.seed(seed_number)
-    set_global_rng_seed(seed_number)
+    ren.random.seed(seed_number)

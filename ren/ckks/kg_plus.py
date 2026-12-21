@@ -9,7 +9,6 @@ from ren.container import PolyContainer
 from ren.device import Device
 from ren.poly import Poly
 from ren.polydist import DiscreteGaussian, Ternary
-from ren.random import ChaChaRng
 from ren.ring import RingSpec, _max_modulus_for_dtype
 from ren.ckks.errors import InvalidParameterError, ParameterMismatchError
 from ren.utils import find_contiguous_subset
@@ -143,7 +142,6 @@ class TransmissionKeys(PolyContainer):
         secret: Poly,
         max_master_keys: int = 3,
         security: int | None = 128,
-        rng: ChaChaRng | None = None,
         **galois: Unpack[GaloisKeyRequest],
     ) -> Self:
         """Generate the client artifact for the requested ordinary key layout.
@@ -176,10 +174,6 @@ class TransmissionKeys(PolyContainer):
         if secret.ring != params.highest_ring:
             raise ParameterMismatchError("secret key ring does not match CKKSParams ring")
 
-        rng_device = rng.device if rng is not None else None
-        device = Device.canonicalize(secret.device or rng_device)
-        if rng is not None and rng.device != device:
-            raise ParameterMismatchError(f"secret key is on {device}, got RNG on {rng.device}")
         if not isinstance(params.noise_dist, DiscreteGaussian):
             raise InvalidParameterError(f"KG+ requires a DiscreteGaussian noise distribution, got {type(params.noise_dist).__name__}")
         extension_noise = DiscreteGaussian(n=2 * params.noise_dist.n, stdev=params.noise_dist.stdev)
@@ -191,28 +185,18 @@ class TransmissionKeys(PolyContainer):
         master_steps = _master_rotation_steps(rotation_steps, max_master_keys)
         aux_primes = _select_kg_plus_aux_primes(params, need_master=bool(master_steps), security=security)
 
-        if rng is None:
-            rng = Device[device].default_rng()
         # KG+ samples an independent s₁ (from the params' secret distribution,
         # which describes ``secret`` too) and forms s̃ = s + Y·s₁ over the
         # extension ring. The homing key later switches only s₁ back to s.
-        aux_secret = Poly.rand(params.secret_key_dist, secret.ring, rng=rng)
+        aux_secret = Poly.rand(params.secret_key_dist, secret.ring, device=secret.device)
         extension_secret = _embed_pair(secret, aux_secret, extension_key_ring)
 
-        homing_key = _generate_homing_key(
-            params,
-            secret=secret,
-            aux_secret=aux_secret,
-            homing_primes=aux_primes.homing,
-            rng=rng,
-        )
+        homing_key = _generate_homing_key(params, secret=secret, aux_secret=aux_secret, homing_primes=aux_primes.homing)
 
         # enck': Enc_s̃(0) over the extension of P ∪ Q. Homing its even part
         # yields the base public key; adding per-digit gadget masks to its `a`
         # part yields the identity rotation key that seeds master derivation.
-        extension_encryption_key = RLWECiphertext._encrypt(
-            Poly.zero(extension_key_ring), secret=extension_secret, error_dist=extension_noise, rng=rng
-        )
+        extension_encryption_key = RLWECiphertext._encrypt(Poly.zero(extension_key_ring), secret=extension_secret, error_dist=extension_noise)
 
         # TrmEvk: Enc_s̃(P'·(s² + Y·σ₋₁(s))) over the extension of P' ∪ P ∪ Q.
         # The server multiplies by per-digit mask constants (introducing the
@@ -223,16 +207,10 @@ class TransmissionKeys(PolyContainer):
         conjugation_elt = 2 * params.n - 1
         conjugated = s.automorphism(conjugation_elt) if conjugation_elt in galois_key_rings else Poly.zero(s.ring)
         transmission_prod = math.prod(aux_primes.transmission)
-        message = _embed_pair(s * s, conjugated, transmission_ring).scale_by_primes(
-            (0,) * len(aux_primes.transmission) + tuple(transmission_prod % prime for prime in key_moduli)
-        )
-        evaluation_transmission_key = RLWECiphertext._encrypt(
-            message,
-            secret=extension_secret,
-            error_dist=extension_noise,
-            output_noise_info=CKKSNoiseInfo.unbounded(),
-            rng=rng,
-        )
+        scalars = (0,) * len(aux_primes.transmission) + tuple(transmission_prod % prime for prime in key_moduli)
+        message = _embed_pair(s * s, conjugated, transmission_ring).scale_by_primes(scalars)
+        noise = CKKSNoiseInfo.unbounded()
+        evaluation_transmission_key = RLWECiphertext._encrypt(message, secret=extension_secret, error_dist=extension_noise, output_noise_info=noise)
 
         # Master rotation keys: permute-first Method-II keys over the extension
         # ring at the P^(m) ∪ P ∪ Q modulus, one digit each (dnum = 1).
@@ -246,13 +224,9 @@ class TransmissionKeys(PolyContainer):
             )
             for step in sorted(master_steps):
                 galois_elt = steps_to_galois_elt(step, 2 * params.n)
-                master_galois_keys[galois_elt] = SwitchKey.generate(
-                    master_ks_params,
-                    target_secret_qt=extension_secret.automorphism(galois_elt).lift_to_ring(master_ks_params.ring_qt),
-                    encrypting_secret=extension_secret,
-                    error_dist=extension_noise,
-                    rng=rng,
-                )
+                rotated = extension_secret.automorphism(galois_elt).lift_to_ring(master_ks_params.ring_qt)
+                key = SwitchKey.generate(master_ks_params, target_secret_qt=rotated, encrypting_secret=extension_secret, error_dist=extension_noise)
+                master_galois_keys[galois_elt] = key
 
         return cls(
             params=params,
@@ -525,14 +499,7 @@ def _master_rotation_steps(target_steps: Collection[int], max_master_keys: int) 
     return {step for step in (1 << (radix_bits * i) for i in range(count)) if step <= max_step}
 
 
-def _generate_homing_key(
-    params: CKKSParams,
-    *,
-    secret: Poly,
-    aux_secret: Poly,
-    homing_primes: tuple[int, ...],
-    rng: ChaChaRng,
-) -> SwitchKey:
+def _generate_homing_key(params: CKKSParams, *, secret: Poly, aux_secret: Poly, homing_primes: tuple[int, ...]) -> SwitchKey:
     """Base-ring switch key from the auxiliary secret s₁ to the scheme secret s.
 
     Its decomposition basis is the full key modulus P ∪ Q (the modulus homed
@@ -541,15 +508,13 @@ def _generate_homing_key(
     paper's gadget rank dnum^(h) = ceil(log PQ / log P^(h)).
     """
     base_key_ring = params._highest_key_switch_params.ring_qt
-    homing_ks_params = _homing_key_params(base_key_ring, homing_primes)
+    ks_params = _homing_key_params(base_key_ring, homing_primes)
     # Stamped with its fresh noise (the scheme's own switch keys are unbounded)
     # so that homing enck' yields a bounded public key, and with it bounded
     # fresh encryptions on the server.
     noise_info = _fresh_encryption_noise(params.n, params.noise_dist)
-    target_secret_qt = aux_secret.lift_to_ring(homing_ks_params.ring_qt)
-    return SwitchKey.generate(
-        homing_ks_params, target_secret_qt=target_secret_qt, encrypting_secret=secret, error_dist=params.noise_dist, noise_info=noise_info, rng=rng
-    )
+    aux_qt = aux_secret.lift_to_ring(ks_params.ring_qt)
+    return SwitchKey.generate(ks_params, target_secret_qt=aux_qt, encrypting_secret=secret, error_dist=params.noise_dist, noise_info=noise_info)
 
 
 def _rescale_rounding_noise(params: CKKSParams) -> CKKSNoiseInfo:

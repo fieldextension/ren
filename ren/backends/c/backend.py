@@ -2,14 +2,12 @@ import ctypes
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import cache
-import os
 import tempfile
 from typing import Any
 
 from ren.backend import Backend
 from ren.backends.python import PythonAllocator
 from ren.ir.node import Node
-from ren.random import ChaChaRng
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,8 +26,6 @@ class CBackend(Backend):
     def __init__(self) -> None:
         self._allocator = PythonAllocator()
         self._make_kernel_cache: dict[Node, CProgram] = {}
-        # We can't allocate buffers in the constructor, so set default rng lazily
-        self._default_rng: ChaChaRng | None = None
 
     @property
     def allocator(self) -> PythonAllocator:
@@ -57,16 +53,3 @@ class CBackend(Backend):
             f.write(binary)
             f.flush()
             return ctypes.CDLL(f.name)
-
-    def set_default_rng(self, rng: ChaChaRng):
-        if not isinstance(rng, ChaChaRng):
-            raise TypeError("rng must be a ChaChaRng")
-        if rng.device != self.device:
-            raise ValueError(f"RNG device mismatch: {rng.device} != {self.device}")
-        self._default_rng = rng
-
-    def default_rng(self) -> ChaChaRng:
-        if self._default_rng is None:
-            self.set_default_rng(ChaChaRng(self.device, os.urandom(ChaChaRng.seed_size)))
-        assert self._default_rng is not None
-        return self._default_rng

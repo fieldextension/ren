@@ -3,13 +3,14 @@ from collections.abc import Collection, Iterator, Mapping
 from dataclasses import dataclass, field
 from math import sqrt
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Self, TypedDict, Unpack
+from typing import TYPE_CHECKING, Self, Unpack
+
+from typing_extensions import TypedDict
 
 from ren.device import Device
 from ren.poly import Poly
 from ren.container import PolyContainer
 from ren.polydist import PolyDistWithBounds, SparseTernary
-from ren.random import ChaChaRng
 from ren.ring import RingSpec
 from ren.ckks.errors import InvalidParameterError, ParameterMismatchError
 from ren.utils import find_contiguous_subset
@@ -25,7 +26,7 @@ if TYPE_CHECKING:
     from .context import CKKSContext
 
 
-class GaloisKeyRequest(TypedDict, total=False):
+class GaloisKeyRequest(TypedDict, total=False, closed=True):
     """Galois keys to generate alongside the mandatory scheme keys.
 
     ``rotations``: a flat collection targets ``params.default_level``; a mapping
@@ -43,27 +44,15 @@ class GaloisKeyRequest(TypedDict, total=False):
     hoist_bootstrap_rotations: bool
 
 
-def generate_secret(params: CKKSParams, *, level: int | None = None, device: str | None = None, rng: ChaChaRng | None = None) -> Poly:
+def generate_secret(params: CKKSParams, *, level: int | None = None, device: str | None = None) -> Poly:
     """Generate a secret using the configured distribution, at the highest ring by default."""
     ring = params.highest_ring if level is None else params.ring_at(level)
-    if rng is None:
-        device = Device.canonicalize(device)
-        rng = Device[device].default_rng()
-    elif device is not None and rng.device != Device.canonicalize(device):
-        raise ParameterMismatchError(f"secret generation requested {Device.canonicalize(device)}, got RNG on {rng.device}")
-    return Poly.rand(params.secret_key_dist, ring, rng=rng)
+    return Poly.rand(params.secret_key_dist, ring, device=device)
 
 
-def keygen(
-    params: CKKSParams,
-    *,
-    secret: Poly | None = None,
-    device: str | None = None,
-    rng: ChaChaRng | None = None,
-    **galois: Unpack[GaloisKeyRequest],
-) -> CKKSKeySet:
-    """Generate a complete local key set, optionally from an existing secret key."""
-    return CKKSKeySet.generate(params, secret=secret, device=device, rng=rng, **galois)
+def keygen(params: CKKSParams, *, secret: Poly | None = None, device: str | None = None, **galois: Unpack[GaloisKeyRequest]) -> CKKSKeySet:
+    """Generate a local key set from an existing secret or sample a fresh secret on the requested device."""
+    return CKKSKeySet.generate(params, secret=secret, device=device, **galois)
 
 
 def _galois_elts_by_level(params: CKKSParams, request: GaloisKeyRequest) -> dict[int, frozenset[int]]:
@@ -184,50 +173,34 @@ class CKKSKeySet(PolyContainer):
             raise ParameterMismatchError(f"CKKS key set polynomial device mismatch: got {', '.join(sorted(devices))}")
 
     @classmethod
-    def generate(
-        cls,
-        params: CKKSParams,
-        *,
-        secret: Poly | None = None,
-        device: str | None = None,
-        rng: ChaChaRng | None = None,
-        **galois: Unpack[GaloisKeyRequest],
-    ) -> Self:
+    def generate(cls, params: CKKSParams, *, secret: Poly | None = None, device: str | None = None, **galois: Unpack[GaloisKeyRequest]) -> Self:
         """Generate a complete local key set in NTT form, optionally from an existing secret key.
 
-        When ``secret`` is provided, ``params.secret_key_dist`` describes
-        the distribution from which it was sampled. See :class:`GaloisKeyRequest`
-        for the Galois key keywords.
+        Pass ``device`` to sample a fresh secret there, or pass an existing
+        ``secret`` sampled from ``params.secret_key_dist`` to use its device.
+        See :class:`GaloisKeyRequest` for the Galois key keywords.
         """
         galois_elts_by_level = _galois_elts_by_level(params, galois)
         galois_key_params = _galois_key_params(params, galois_elts_by_level)
         if secret is None:
-            secret = generate_secret(params, device=device, rng=rng)
-        key_device = secret.device
-        if device is not None:
-            device = Device.canonicalize(device)
-            if key_device not in (None, device):
-                raise ParameterMismatchError(f"keygen requested {device}, got secret key on {key_device}")
+            secret = generate_secret(params, device=device)
+        elif device is not None:
+            raise TypeError("secret and device are mutually exclusive")
 
         if secret.ring != params.highest_ring:
             raise ParameterMismatchError("secret key ring does not match CKKSParams ring")
-        rng_device = rng.device if rng is not None else None
-        device = Device.canonicalize(key_device or device or rng_device)
-        if rng is None:
-            rng = Device[device].default_rng()
-        elif rng.device != device:
-            raise ParameterMismatchError(f"CKKS key set is on {device}, got RNG on {rng.device}")
 
         # Generate a public key from the secret key.
+        noise_dist = params.noise_dist
         zero = Poly.zero(params.highest_ring)
-        ct = RLWECiphertext._encrypt(zero, secret=secret, error_dist=params.noise_dist, rng=rng)
+        ct = RLWECiphertext._encrypt(zero, secret=secret, error_dist=noise_dist)
         pk = PublicKey(ct=ct)
 
         # Generate the relinearization key for the highest key-switch layout.
         top_ks_params = params._highest_key_switch_params
         # Align the secret to this Q level, then square it for the target secret.
         s_qt = secret._to_ring_small_coeffs(top_ks_params.ring_qt)
-        rlk = SwitchKey.generate(top_ks_params, target_secret_qt=s_qt * s_qt, encrypting_secret=secret, error_dist=params.noise_dist, rng=rng)
+        rlk = SwitchKey.generate(top_ks_params, target_secret_qt=s_qt * s_qt, encrypting_secret=secret, error_dist=noise_dist)
 
         # Generate Galois keys with the requested Method-II parameters.
         # Permute-last: each key encrypts s (masked by prod(P) per segment)
@@ -239,13 +212,7 @@ class CKKSKeySet(PolyContainer):
             s_qt = secret._to_ring_small_coeffs(ks_params.ring_qt)
             g_inv = pow(galois_elt, -1, 2 * params.n)
             enc_secret = secret.automorphism(g_inv)
-            galois_keys[galois_elt] = SwitchKey.generate(
-                ks_params,
-                target_secret_qt=s_qt,
-                encrypting_secret=enc_secret,
-                error_dist=params.noise_dist,
-                rng=rng,
-            )
+            galois_keys[galois_elt] = SwitchKey.generate(ks_params, target_secret_qt=s_qt, encrypting_secret=enc_secret, error_dist=noise_dist)
 
         dense_to_sparse_key = sparse_to_dense_key = None
         boot_params = params.boot_params
@@ -263,17 +230,13 @@ class CKKSKeySet(PolyContainer):
                 digit_sizes=(1,) * len(bootstrap_base_ring.moduli),
             )
             sparse_dist = SparseTernary(n=params.n, h=boot_params.sparse_encapsulation_weight)
-            s_sparse = Poly.rand(sparse_dist, params.highest_ring, rng=rng)
+            s_sparse = Poly.rand(sparse_dist, params.highest_ring, device=secret.device)
 
-            target_secret_qt = secret._to_ring_small_coeffs(enc_ks_params.ring_qt)
-            dense_to_sparse_key = SwitchKey.generate(
-                enc_ks_params, target_secret_qt=target_secret_qt, encrypting_secret=s_sparse, error_dist=params.noise_dist, rng=rng
-            )
+            s_qt = secret._to_ring_small_coeffs(enc_ks_params.ring_qt)
+            dense_to_sparse_key = SwitchKey.generate(enc_ks_params, target_secret_qt=s_qt, encrypting_secret=s_sparse, error_dist=noise_dist)
 
-            target_secret_qt = s_sparse._to_ring_small_coeffs(top_ks_params.ring_qt)
-            sparse_to_dense_key = SwitchKey.generate(
-                top_ks_params, target_secret_qt=target_secret_qt, encrypting_secret=secret, error_dist=params.noise_dist, rng=rng
-            )
+            s_sparse_qt = s_sparse._to_ring_small_coeffs(top_ks_params.ring_qt)
+            sparse_to_dense_key = SwitchKey.generate(top_ks_params, target_secret_qt=s_sparse_qt, encrypting_secret=secret, error_dist=noise_dist)
         return cls(
             params=params,
             sk=secret,
@@ -364,25 +327,22 @@ class CKKSKeySet(PolyContainer):
 class PublicKey(PolyContainer):
     ct: RLWECiphertext
 
-    def encrypt(self, m: Poly, params: CKKSParams, *, noise_info: CKKSNoiseInfo, rng: ChaChaRng | None = None) -> RLWECiphertext:
+    def encrypt(self, m: Poly, params: CKKSParams, *, noise_info: CKKSNoiseInfo) -> RLWECiphertext:
         """Encrypt a polynomial without an active CKKS context.
 
         Project the key to the message ring and add encryption noise to
         ``noise_info``. Parameters supply the ephemeral-secret and error distributions.
         """
-        if rng is not None and self.ct.device is not None and rng.device != self.ct.device:
-            raise ParameterMismatchError(f"public key is on {self.ct.device}, got RNG on {rng.device}")
         if not m.ring.is_quotient_of(self.ct.ring):
             raise ParameterMismatchError("ring is not a quotient of the public key's ring")
         pk = self.ct.map_polys(lambda poly: poly.to_quotient_ring(m.ring))
-        if rng is None:
-            rng = Device[Device.canonicalize(self.ct.device)].default_rng()
         ring = m.ring
         n = ring.n
         # The multiplicative factor uses the same distribution as the secret key.
-        r = Poly.rand(params.secret_key_dist, ring, rng=rng)
-        e0 = Poly.rand(params.noise_dist, ring, rng=rng)
-        e1 = Poly.rand(params.noise_dist, ring, rng=rng)
+        device = self.ct.device
+        r = Poly.rand(params.secret_key_dist, ring, device=device)
+        e0 = Poly.rand(params.noise_dist, ring, device=device)
+        e1 = Poly.rand(params.noise_dist, ring, device=device)
 
         # Multiply the public key by r.
         masked_pk = pk._multiply_small_polynomial_coeffs(r, norm_bound=1)
@@ -429,7 +389,6 @@ class SwitchKey(PolyContainer):
         encrypting_secret: Poly,
         error_dist: PolyDistWithBounds,
         noise_info: CKKSNoiseInfo | None = None,
-        rng: ChaChaRng,
     ) -> Self:
         """
         Generate a Method-II switch key.
@@ -456,7 +415,7 @@ class SwitchKey(PolyContainer):
         digits: list[RLWECiphertext] = []
 
         for mask_term in _switch_key_mask_terms(target_secret_qt, ks_params):
-            ct = RLWECiphertext._encrypt(mask_term, secret=encrypting_secret, error_dist=error_dist, output_noise_info=noise_info, rng=rng)
+            ct = RLWECiphertext._encrypt(mask_term, secret=encrypting_secret, error_dist=error_dist, output_noise_info=noise_info)
             digits.append(ct)
 
         return cls(digits=tuple(digits), digit_sizes=ks_params.digit_sizes)

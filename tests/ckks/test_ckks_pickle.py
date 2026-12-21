@@ -3,11 +3,11 @@ from dataclasses import replace
 
 import pytest
 
+import ren
 from ren import realize
 from ren.context import Context
 from ren.device import Device
 from ren.polydist import KeyDist, SparseTernary
-from ren.random import set_global_rng_seed
 from ren.ckks import CKKSKeySet, CKKSParams, Ciphertext, decode, decrypt, encode, encrypt, keygen
 from ren.ckks.metadata import Bound, CKKSNoiseInfo
 from tests.ckks.params import small_params
@@ -20,7 +20,7 @@ def test_params() -> CKKSParams:
 
 @pytest.fixture(scope="module")
 def keys(test_params: CKKSParams) -> CKKSKeySet:
-    set_global_rng_seed(42)
+    ren.random.seed(42)
     rotations = {2**i for i in range(test_params.logn - 1)}
     return keygen(test_params, rotations=rotations, conjugation=True).realize()
 

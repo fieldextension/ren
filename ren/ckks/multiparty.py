@@ -8,10 +8,9 @@ from types import MappingProxyType
 from typing import Unpack
 
 from ren.container import PolyContainer
-from ren.device import Device
 from ren.poly import Poly
 from ren.polydist import MINIMUM_ENCRYPTION_NOISE_STD_DEV, DiscreteGaussian
-from ren.random import ChaChaRng, rng_from_int_seed
+from ren.random import rng_from_int_seed
 from ren.ckks._rlwe import RLWECiphertext, _fresh_encryption_noise
 from ren.ckks.ckks import Ciphertext
 from ren.ckks.context import context
@@ -83,14 +82,7 @@ def flooding_std_dev(ct_noise: Bound, params: CKKSParams, *, statistical_securit
     return max(flooding_std, params.noise_dist.coeff_inf_norm_bound())
 
 
-def partial_decrypt(
-    ct: Ciphertext,
-    *,
-    flooding_std_dev: float,
-    quorum: Collection[int] | None = None,
-    party: int | None = None,
-    rng: ChaChaRng | None = None,
-) -> PartialDecryption:
+def partial_decrypt(ct: Ciphertext, *, flooding_std_dev: float, quorum: Collection[int] | None = None, party: int | None = None) -> PartialDecryption:
     """Compute a partial decryption using the active multiparty keyset.
 
     Rerandomize the ciphertext before distributing it. The caller binds each
@@ -108,8 +100,6 @@ def partial_decrypt(
     if not isfinite(flooding_std_dev) or flooding_std_dev <= 0:
         raise ValueError("flooding standard deviation must be finite and positive")
     device = ct.device or secret.device
-    if rng is not None and device is not None and rng.device != device:
-        raise ParameterMismatchError(f"decryption is on {device}, got RNG on {rng.device}")
     if multiparty.threshold is None:
         if quorum is not None or party is not None:
             raise ParameterMismatchError("additive shares do not accept threshold-decryption arguments")
@@ -141,9 +131,7 @@ def partial_decrypt(
         s = s * (num * pow(den, -1, q) % q)
 
     noise_dist = DiscreteGaussian(ct.ring.n, Fraction(ceil(flooding_std_dev)))
-    if rng is None:
-        rng = Device[Device.canonicalize(device)].default_rng()
-    d = ct.a * s + Poly.rand(noise_dist, ct.ring, rng=rng)
+    d = ct.a * s + Poly.rand(noise_dist, ct.ring, device=device)
     return PartialDecryption(d=d, noise_info=_fresh_encryption_noise(ct.ring.n, noise_dist))
 
 
@@ -304,7 +292,7 @@ class Dkg:
         dkg._initialize(params, seed, multiparty, galois_elts_by_level, device=None)
         return dkg
 
-    def round1(self, secret: Poly | None = None, *, rng: ChaChaRng | None = None) -> tuple[DkgRound1State, DkgRound1Share]:
+    def round1(self, secret: Poly | None = None) -> tuple[DkgRound1State, DkgRound1Share]:
         """Return private round state and a public contribution.
 
         ``secret`` is sampled from ``params.secret_key_dist`` when omitted;
@@ -312,34 +300,32 @@ class Dkg:
         for ``round2`` and ``finish``.
         """
         params = self.params
-        if rng is None:
-            rng = Device[self.device].default_rng()
-        s = generate_secret(params, device=self.device, rng=rng).ntt() if secret is None else secret
+        s = generate_secret(params, device=self.device).ntt() if secret is None else secret
         if s.ring != params.highest_ring:
             raise ParameterMismatchError("secret key share does not match the DKG ring")
         zero = Poly.zero(params.highest_ring)
-        public_key_body = self._encrypt(zero, s, self.pk_mask, rng).b
+        public_key_body = self._encrypt(zero, s, self.pk_mask).b
 
         galois_keys = {}
         for galois_elt, material in self.galois_key_material.items():
             # Permute-last: encrypt s under sigma_{g^-1}(s). Rotation applies
             # sigma_g to the key-switch output; see CKKSKeySet.generate.
             g_inv = pow(galois_elt, -1, 2 * params.n)
-            galois_keys[galois_elt] = self._switch_key_digits(s, s.automorphism(g_inv), material.masks, material.key_switch_params, rng)
+            galois_keys[galois_elt] = self._switch_key_digits(s, s.automorphism(g_inv), material.masks, material.key_switch_params)
 
         # h_{0,i} = -u_i*a_3 + s_i*w + e_{0,i}; h_{1,i} = s_i*a_3 + e_{1,i}.
         # a_3 is the common mask, w the decomposition basis, and u_i a fresh secret.
-        u = generate_secret(params, rng=rng)
-        h0 = self._switch_key_digits(s, u, self.rlk_masks, params._highest_key_switch_params, rng)
+        u = generate_secret(params, device=self.device)
+        h0 = self._switch_key_digits(s, u, self.rlk_masks, params._highest_key_switch_params)
         zero = Poly.zero(params._highest_key_switch_params.ring_qt)
-        h1 = tuple(self._encrypt(zero, -s, mask, rng).b for mask in self.rlk_masks)
+        h1 = tuple(self._encrypt(zero, -s, mask).b for mask in self.rlk_masks)
 
         v = None
         transport_keys = ()
         if self.multiparty.threshold is not None:
-            v = generate_secret(params, level=1, rng=rng)
-            a = Poly.uniform(params.ring_at(1), rng=rng)
-            transport_keys = (PublicKey(self._encrypt(Poly.zero(a.ring), v, a, rng)),)
+            v = generate_secret(params, level=1, device=self.device)
+            a = Poly.uniform(params.ring_at(1), device=self.device)
+            transport_keys = (PublicKey(self._encrypt(Poly.zero(a.ring), v, a)),)
         return DkgRound1State(s, u, v), DkgRound1Share(public_key_body, galois_keys, DkgRound2Input(h0, h1, transport_keys))
 
     def aggregate_round1(self, shares: Sequence[DkgRound1Share]) -> tuple[CKKSKeySet, DkgRound2Input]:
@@ -374,18 +360,20 @@ class Dkg:
         keys = CKKSKeySet(params=params, multiparty=self.multiparty, pk=pk, galois_keys=galois_keys)
         return keys, DkgRound2Input(h0, h1, transport_keys)
 
-    def round2(self, state: DkgRound1State, round2_input: DkgRound2Input, *, rng: ChaChaRng | None = None) -> DkgRound2Share:
+    def round2(self, state: DkgRound1State, round2_input: DkgRound2Input) -> DkgRound2Share:
         self._validate_state(state)
         self._validate_round2_input(round2_input, self.multiparty.num_parties)
-        if rng is None:
-            rng = Device[self.device].default_rng()
+        for poly in round2_input.polys():
+            if (device := poly.device) is not None and device != self.device:
+                raise ParameterMismatchError(f"round 2 input is on {device}, expected DKG device {self.device}")
+
         s = state.secret
         u = state.relinearization_secret
         # h'_{0,i} = s_i*h_0 + e_{2,i}; h'_{1,i} = (u_i - s_i)*h_1 + e_{3,i}.
         # Only their sum h'_i is needed. Encryption negates the secret argument.
         zero = Poly.zero(self.params._highest_key_switch_params.ring_qt)
-        h0_prime = tuple(self._encrypt(zero, -s, mask, rng).b for mask in round2_input.relinearization_h0)
-        h1_prime = tuple(self._encrypt(zero, -(u - s), mask, rng).b for mask in round2_input.relinearization_h1)
+        h0_prime = tuple(self._encrypt(zero, -s, mask).b for mask in round2_input.relinearization_h0)
+        h1_prime = tuple(self._encrypt(zero, -(u - s), mask).b for mask in round2_input.relinearization_h1)
         h_prime = tuple(a + b for a, b in zip(h0_prime, h1_prime, strict=True))
 
         encrypted_shares = []
@@ -393,7 +381,7 @@ class Dkg:
         if threshold is not None:
             # Shamir secret sharing is over Z_{q_0}; position i uses point i + 1.
             ring = self.params.ring_at(0)
-            coeffs = [s.to_quotient_ring(ring)] + [Poly.uniform(ring, rng=rng) for _ in range(threshold - 1)]
+            coeffs = [s.to_quotient_ring(ring)] + [Poly.uniform(ring, device=self.device) for _ in range(threshold - 1)]
             scaling_factor = self.params.ring_at(1).q // ring.q
             for point, pk in enumerate(round2_input.transport_public_keys, start=1):
                 share = coeffs[-1]
@@ -401,7 +389,7 @@ class Dkg:
                     share = share * point + coeff
                 # Multiplication by the modulus ratio makes the choice of lift immaterial.
                 scaled_share = share.lift_to_ring(pk.ct.ring) * scaling_factor
-                encrypted_shares.append(pk.encrypt(scaled_share, self.params, noise_info=CKKSNoiseInfo.zero(), rng=rng))
+                encrypted_shares.append(pk.encrypt(scaled_share, self.params, noise_info=CKKSNoiseInfo.zero()))
         return DkgRound2Share(h_prime, tuple(encrypted_shares))
 
     def aggregate_round2(self, round2_input: DkgRound2Input, shares: Sequence[DkgRound2Share]) -> tuple[SwitchKey, tuple[RLWECiphertext, ...]]:
@@ -448,12 +436,12 @@ class Dkg:
 
         return CKKSKeySet(params=self.params, multiparty=self.multiparty, sk=secret)
 
-    def _encrypt(self, m: Poly, s: Poly, mask: Poly, rng: ChaChaRng) -> RLWECiphertext:
+    def _encrypt(self, m: Poly, s: Poly, mask: Poly) -> RLWECiphertext:
         """Encrypt with DKG's error distribution and explicit shared mask."""
-        return RLWECiphertext._encrypt(m, secret=s, mask=mask, error_dist=self.params.noise_dist, output_noise_info=CKKSNoiseInfo.zero(), rng=rng)
+        return RLWECiphertext._encrypt(m, secret=s, mask=mask, error_dist=self.params.noise_dist, output_noise_info=CKKSNoiseInfo.zero())
 
     def _switch_key_digits(
-        self, target_secret: Poly, encrypting_secret: Poly, masks: tuple[Poly, ...], ks_params: KeySwitchParams, rng: ChaChaRng
+        self, target_secret: Poly, encrypting_secret: Poly, masks: tuple[Poly, ...], ks_params: KeySwitchParams
     ) -> tuple[Poly, ...]:
         """Encrypt target_secret*P on each D segment under encrypting_secret.
 
@@ -462,7 +450,7 @@ class Dkg:
         """
         target_qt = target_secret._to_ring_small_coeffs(ks_params.ring_qt)
         mask_terms = _switch_key_mask_terms(target_qt, ks_params)
-        return tuple(self._encrypt(term, encrypting_secret, mask, rng).b for mask, term in zip(masks, mask_terms, strict=True))
+        return tuple(self._encrypt(term, encrypting_secret, mask).b for mask, term in zip(masks, mask_terms, strict=True))
 
     def _aggregate_switch_key(self, masks: tuple[Poly, ...], shares: Sequence[tuple[Poly, ...]], ks_params: KeySwitchParams) -> SwitchKey:
         """Sum digit bodies and pair them with the shared masks in NTT form."""

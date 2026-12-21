@@ -8,13 +8,14 @@ from typing import assert_type
 
 import pytest
 
+import ren
 from ren import jit
 from ren.context import Context, DEV
 from ren.device import Device
 from ren.dtype import dtypes
 from ren.poly import Poly
 from ren.polydist import SparseTernary
-from ren.random import rng_from_int_seed, set_global_rng_seed
+from ren.random import global_rng, rng_from_int_seed
 from ren.ring import Domain
 from ren.ckks.errors import InvalidParameterError, ParameterMismatchError
 from ren.ckks import (
@@ -49,7 +50,7 @@ def test_keygen_rejects_hoisted_bootstrap_rotations_without_bootstrapping():
 
 @pytest.fixture(scope="module")
 def keys() -> CKKSKeySet:
-    set_global_rng_seed(42)
+    ren.random.seed(42)
     params = small_params()
     return keygen(
         params,
@@ -104,16 +105,12 @@ def test_keygen_rejects_invalid_galois_key_requests():
 
 def test_secret_key_generate():
     params = small_params()
-    rng = rng_from_int_seed(42, device="python")
-    secret_key = generate_secret(params, rng=rng)
+    secret_key = generate_secret(params, device="python")
 
     assert secret_key.ring == params.highest_ring
     assert secret_key.device == "python"
     keys = CKKSKeySet(params=params, sk=secret_key)
     assert keys.sk is secret_key
-
-    with pytest.raises(ParameterMismatchError, match="secret generation requested cuda:3, got RNG on python"):
-        generate_secret(params, device="cuda:3", rng=rng)
 
 
 @pytest.mark.parametrize("level,sparse", [(None, False), (1, True)])
@@ -121,22 +118,24 @@ def test_generate_secret_uses_configured_distribution_and_level(level, sparse):
     params = small_params()
     if sparse:
         params = replace(params, secret_key_dist=SparseTernary(params.n, 8))
-    secret = generate_secret(params, level=level, rng=rng_from_int_seed(42))
+    ren.random.seed(42)
+    secret = generate_secret(params, level=level)
     assert secret.ring == (params.highest_ring if level is None else params.ring_at(level))
     coefficients = secret.to_centered_list()
     assert set(coefficients) <= {-1, 0, 1}
     if sparse:
         assert sum(value != 0 for value in coefficients) == 8
-    expected = Poly.rand(params.secret_key_dist, secret.ring, rng=rng_from_int_seed(42))
+    ren.random.seed(42)
+    expected = Poly.rand(params.secret_key_dist, secret.ring)
     assert secret.equals(expected)
 
 
 @pytest.mark.parametrize("level", [-1, 999])
 def test_generate_secret_rejects_invalid_level_before_sampling(level):
-    rng = rng_from_int_seed(42)
+    ren.random.seed(42)
     with pytest.raises(InvalidParameterError):
-        generate_secret(small_params(), level=level, rng=rng)
-    assert rng.reserve() == 0
+        generate_secret(small_params(), level=level)
+    assert global_rng().reserve() == 0
 
 
 def test_context_is_required_by_default_and_optional_when_requested():
@@ -163,9 +162,8 @@ def test_keyset_generate_accepts_existing_secret_key(keys: CKKSKeySet):
 
     assert derived.sk is keys.sk
 
-    target_device = "cuda:3" if keys.device != "cuda:3" else "python"
-    with pytest.raises(ParameterMismatchError, match=f"got secret key on {keys.device}"):
-        CKKSKeySet.generate(keys.params, secret=keys.sk, device=target_device)
+    with pytest.raises(TypeError, match="secret and device are mutually exclusive"):
+        CKKSKeySet.generate(keys.params, secret=keys.sk, device=keys.device)
 
 
 def test_keyset_context_uses_keyset_device():
@@ -280,20 +278,16 @@ def test_context_holds_keyset():
     assert ctx.params is keys.params
 
 
-def test_keygen_device_and_rng_must_match():
-    rng = rng_from_int_seed(42, device="python")
-    rng_keys = keygen(small_params(), rng=rng)
-    keys = keygen(small_params(), device="python", rng=rng)
+def test_keygen_uses_secret_device():
+    params = small_params()
+    secret = generate_secret(params, device="python")
+    with Device.scope("cuda:999"):
+        keys = keygen(params, secret=secret)
+        assert keys.device == "python"
+        keys.realize()
 
-    assert rng_keys.device == "python"
-    assert keys.device == "python"
-
-    with pytest.raises(ParameterMismatchError, match="requested cuda:3, got RNG on python"):
-        keygen(small_params(), device="cuda:3", rng=rng)
-
-    assert isinstance(keys.sk, Poly)
-    with pytest.raises(ParameterMismatchError, match="CKKS key set is on cuda:3, got RNG on python"):
-        keygen(keys.params, secret=keys.sk.to("cuda:3"), rng=rng)
+    with pytest.raises(TypeError, match="secret and device are mutually exclusive"):
+        keygen(params, secret=secret, device="cuda:3")
 
 
 def test_single_party_keyset_uses_secret_distribution_norms():
@@ -603,7 +597,7 @@ def test_public_key_encrypt_and_decrypt_without_context(keys: CKKSKeySet, level:
     assert keys.pk is not None
     m = Poly.const(1234, keys.params.ring_at(level))
     noise = CKKSNoiseInfo(noise_bound=11, noise_heuristic_bound=7, msg_bound=1234)
-    ct = keys.pk.encrypt(m, keys.params, noise_info=noise, rng=rng_from_int_seed(5))
+    ct = keys.pk.encrypt(m, keys.params, noise_info=noise)
     assert_type(ct, RLWECiphertext)
     assert type(ct) is RLWECiphertext
     assert ct.ring == m.ring
@@ -652,10 +646,10 @@ def test_public_key_encrypt_rejects_message_above_key_ring(keys: CKKSKeySet, lev
     assert keys.pk is not None
     key = keys.pk.map_polys(lambda poly: poly.to_quotient_ring(keys.params.ring_at(level)))
     m = Poly.zero(keys.params.highest_ring)
-    rng = rng_from_int_seed(12)
+    ren.random.seed(12)
     with pytest.raises(ParameterMismatchError, match="not a quotient"):
-        key.encrypt(m, keys.params, noise_info=CKKSNoiseInfo.zero(), rng=rng)
-    assert rng.reserve() == 0
+        key.encrypt(m, keys.params, noise_info=CKKSNoiseInfo.zero())
+    assert global_rng().reserve() == 0
 
 
 @pytest.mark.parametrize(
@@ -673,10 +667,10 @@ def test_rlwe_encrypt_with_explicit_noise_metadata(keys, kind, level, supplied_m
     m = Poly.const(1234, keys.params.ring_at(level))
     noise = CKKSNoiseInfo.zero()
     mask = Poly.uniform(m.ring, rng=rng_from_int_seed(9)) if supplied_mask else None
-    ciphertexts = [
-        kind._encrypt(m, secret=keys.sk, mask=mask, error_dist=keys.params.noise_dist, output_noise_info=noise, rng=rng_from_int_seed(seed))
-        for seed in (8, 8, 10)
-    ]
+    ciphertexts = []
+    for seed in (8, 8, 10):
+        ren.random.seed(seed)
+        ciphertexts.append(kind._encrypt(m, secret=keys.sk, mask=mask, error_dist=keys.params.noise_dist, output_noise_info=noise))
     first, repeated, different = ciphertexts
     assert first.a.equals(repeated.a) and first.b.equals(repeated.b)
     assert not first.b.equals(different.b)
@@ -695,10 +689,10 @@ def test_rlwe_encrypt_rejects_mismatched_mask(keys, fault):
     assert isinstance(keys.sk, Poly)
     m = Poly.const(1, keys.params.ring_at(0), device=keys.device)
     mask = Poly.zero(keys.params.ring_at(1)) if fault == "ring" else Poly.zero(m.ring, device="cuda:999")
-    rng = rng_from_int_seed(12)
+    ren.random.seed(12)
     with pytest.raises(ParameterMismatchError, match="mask"):
-        RLWECiphertext._encrypt(m, secret=keys.sk, mask=mask, error_dist=keys.params.noise_dist, output_noise_info=CKKSNoiseInfo.zero(), rng=rng)
-    assert rng.reserve() == 0
+        RLWECiphertext._encrypt(m, secret=keys.sk, mask=mask, error_dist=keys.params.noise_dist, output_noise_info=CKKSNoiseInfo.zero())
+    assert global_rng().reserve() == 0
 
 
 @pytest.mark.parametrize("fault", ["device", "degree", "dtype"])
@@ -710,17 +704,15 @@ def test_rlwe_encrypt_rejects_incompatible_secret(keys, fault):
     else:
         secret_ring = replace(ring, n=ring.n // 2) if fault == "degree" else replace(ring, dtype=dtypes.uint64)
         secret = Poly.const(1, secret_ring)
-    rng = rng_from_int_seed(12)
     with pytest.raises(ValueError, match=f"{fault} mismatch"):
-        RLWECiphertext._encrypt(m, secret=secret, error_dist=keys.params.noise_dist, output_noise_info=CKKSNoiseInfo.zero(), rng=rng)
+        RLWECiphertext._encrypt(m, secret=secret, error_dist=keys.params.noise_dist, output_noise_info=CKKSNoiseInfo.zero())
 
 
 def test_public_key_encrypt_rejects_incompatible_message_device(keys):
     assert keys.pk is not None
     m = Poly.const(1, keys.params.ring_at(0), device="cuda:999")
-    rng = rng_from_int_seed(12)
     with pytest.raises(ValueError, match="device mismatch"):
-        keys.pk.encrypt(m, keys.params, noise_info=CKKSNoiseInfo.zero(), rng=rng)
+        keys.pk.encrypt(m, keys.params, noise_info=CKKSNoiseInfo.zero())
 
 
 def test_public_key_encrypt_uses_its_own_device(keys):
@@ -742,22 +734,3 @@ def test_rlwe_encrypt_defaults(keys):
     assert ciphertext.noise_info.msg_bound == 0
     assert 0 < ciphertext.noise_info.noise_heuristic_bound <= ciphertext.noise_info.noise_bound < float("inf")
     ciphertext.realize()
-
-
-@pytest.mark.parametrize("operation", ["public", "secret", "rlwe"])
-def test_key_operations_reject_wrong_rng_device_before_sampling(keys, operation):
-    assert isinstance(keys.sk, Poly)
-    assert keys.pk is not None
-    secret = keys.sk.to("cuda:999")
-    public = keys.pk.to("cuda:999")
-    pt = Plaintext(m=Poly.zero(keys.params.highest_ring, device="cuda:999"), noise_info=CKKSNoiseInfo.zero())
-    rng = rng_from_int_seed(12, device="python")
-    with pytest.raises(ParameterMismatchError, match="RNG on python"):
-        if operation == "public":
-            public.encrypt(pt.m, keys.params, noise_info=pt.noise_info, rng=rng)
-        elif operation == "secret":
-            with keys.to("cuda:999").context():
-                encrypt(pt, rng=rng)
-        else:
-            RLWECiphertext._encrypt(pt.m, secret=secret, error_dist=keys.params.noise_dist, output_noise_info=pt.noise_info, rng=rng)
-    assert rng.reserve() == 0

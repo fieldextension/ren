@@ -7,7 +7,6 @@ from ren.buffer import Buffer
 from ren.dtype import DType
 from ren.engine.pattern import RuleSet
 from ren.ir.node import Node
-from ren.random import ChaChaRng
 
 
 class Compiler(Protocol):
@@ -56,12 +55,6 @@ class Backend(ABC):
 
     @abstractmethod
     def finalize(self) -> None: ...
-
-    @abstractmethod
-    def default_rng(self) -> ChaChaRng: ...
-
-    @abstractmethod
-    def set_default_rng(self, rng: ChaChaRng): ...
 
     @abstractmethod
     def make_kernel(self, body: Node) -> Callable[[Sequence[Any]], None]:

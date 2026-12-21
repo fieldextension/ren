@@ -6,12 +6,13 @@ from functools import cache
 
 import pytest
 
+import ren
 from ren.device import Device
 from ren.context import Context
 from ren.dtype import dtypes
 from ren.poly import Poly
 from ren.polydist import DiscreteGaussian, SparseTernary, Ternary, UniformBounded
-from ren.random import rng_from_int_seed
+from ren.random import global_rng
 from ren.ring import Domain, RingSpec
 from ren.ckks import (
     BootstrappingParams,
@@ -787,10 +788,10 @@ def test_generate_rejects_unsupported_noise_before_sampling():
     base = _kg_plus_test_params()
     params = replace(base, noise_dist=UniformBounded(n=base.n, bound=4))
     secret = Poly.const(1, params.highest_ring)
-    rng = rng_from_int_seed(12)
+    ren.random.seed(12)
     with pytest.raises(InvalidParameterError, match="requires a DiscreteGaussian"):
-        TransmissionKeys.generate(params, secret=secret, security=None, rng=rng)
-    assert rng.reserve() == 0
+        TransmissionKeys.generate(params, secret=secret, security=None)
+    assert global_rng().reserve() == 0
 
 
 def test_generate_accepts_leveled_conjugation():

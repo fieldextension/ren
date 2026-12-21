@@ -7,11 +7,11 @@ import numpy as np
 import pytest
 from flint import acb, arb
 
+import ren
 from ren.bigfloat import BigFloat
 from ren.dtype import dtypes
 from ren.ir import Op
 from ren.poly import Poly
-from ren.random import set_global_rng_seed
 from ren.ckks import (
     CKKSKeySet,
     CKKSLevel,
@@ -488,7 +488,7 @@ def test_dot(keys: CKKSKeySet):
 
 @pytest.fixture(scope="module")
 def rotation_keys() -> CKKSKeySet:
-    set_global_rng_seed(42)
+    ren.random.seed(42)
     return keygen(small_params(), rotations={-3, 3}).realize()
 
 

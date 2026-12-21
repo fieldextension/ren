@@ -7,9 +7,10 @@ from typing import Iterable, assert_type
 
 import pytest
 
+import ren
 from ren import jit, tree
 from ren.device import Device
-from ren.random import ChaChaRng, rng_from_int_seed
+from ren.random import global_rng
 from ren.dtype import dtypes
 from ren.poly import Poly
 from ren.polydist import DiscreteGaussian, Ternary
@@ -107,11 +108,11 @@ def test_additive_decryption_after_ciphertext_and_share_pickle(keys, public_keys
     first = generate_secret(keys.params)
     second = keys.sk - first
     partials = []
-    for i, share in enumerate((first, second)):
+    for share in (first, second):
         participant_keys = pickle.loads(pickle.dumps(public_keys.replace(sk=share)))
         received = pickle.loads(pickle.dumps(prepared))
         with participant_keys.context():
-            partial = partial_decrypt(received, flooding_std_dev=64, rng=rng_from_int_seed(100 + i))
+            partial = partial_decrypt(received, flooding_std_dev=64)
         assert isinstance(partial, PartialDecryption)
         partials.append(pickle.loads(pickle.dumps(partial)))
     plaintext = decrypt(prepared, partials=list(reversed(partials)))
@@ -119,15 +120,17 @@ def test_additive_decryption_after_ciphertext_and_share_pickle(keys, public_keys
         assert decode(plaintext, 2) == pytest.approx([0.25, -0.5], abs=1e-6)
 
 
-def test_partial_decryption_uses_explicit_rng(public_keys: CKKSKeySet, prepared: Ciphertext):
+def test_partial_decryption_draws_fresh_noise(public_keys: CKKSKeySet, prepared: Ciphertext):
     share = generate_secret(public_keys.params)
     with public_keys.replace(sk=share).context():
-        first = partial_decrypt(prepared, flooding_std_dev=64, rng=rng_from_int_seed(10))
-        second = partial_decrypt(prepared, flooding_std_dev=64, rng=rng_from_int_seed(10))
-        different = partial_decrypt(prepared, flooding_std_dev=64, rng=rng_from_int_seed(11))
+        ren.random.seed(10)
+        first = partial_decrypt(prepared, flooding_std_dev=64)
+        second = partial_decrypt(prepared, flooding_std_dev=64)
+        ren.random.seed(10)
+        repeated = partial_decrypt(prepared, flooding_std_dev=64)
     assert_type(first, PartialDecryption)
-    assert first.d.equals(second.d)
-    assert not first.d.equals(different.d)
+    assert first.d.equals(repeated.d)
+    assert not first.d.equals(second.d)
 
 
 def test_decrypt_rejects_wrong_secret_kind(keys, public_keys, prepared):
@@ -195,15 +198,6 @@ def test_share_decrypt_uses_ciphertext_device(public_keys, prepared):
     partial.realize()
 
 
-def test_share_decrypt_rejects_wrong_rng_device_before_sampling(keys, prepared):
-    participant_keys = keys.replace(multiparty=MultipartyParams(num_parties=2)).to("cuda:999")
-    ciphertext = prepared.to("cuda:999")
-    rng = rng_from_int_seed(12, device="python")
-    with participant_keys.context(), pytest.raises(ParameterMismatchError, match="RNG on python"):
-        partial_decrypt(ciphertext, flooding_std_dev=64, rng=rng)
-    assert rng.reserve() == 0
-
-
 @pytest.mark.parametrize("threshold", [None, 2], ids=["additive", "threshold"])
 @pytest.mark.parametrize("sigma", [3.25, 128.25])
 def test_partial_decryption_uses_supplied_flooding(public_keys, prepared, threshold, sigma):
@@ -215,12 +209,14 @@ def test_partial_decryption_uses_supplied_flooding(public_keys, prepared, thresh
     party = 1 if threshold is not None else None
     ct = prepared.replace(noise_info=CKKSNoiseInfo.unbounded())
     with public_keys.replace(sk=share, multiparty=sharing).context():
-        partial = partial_decrypt(ct, flooding_std_dev=sigma, quorum=quorum, party=party, rng=rng_from_int_seed(7))
+        ren.random.seed(7)
+        partial = partial_decrypt(ct, flooding_std_dev=sigma, quorum=quorum, party=party)
     assert_type(partial, PartialDecryption)
     coefficient = 1 if threshold is None else 2  # Lagrange weight at zero for party 1 in {1, 2}.
     error = partial.d - ct.a * share.to_quotient_ring(ct.ring) * coefficient
     noise_dist = DiscreteGaussian(ct.ring.n, Fraction(ceil(sigma)))
-    assert error.equals(Poly.rand(noise_dist, ct.ring, rng=rng_from_int_seed(7)))
+    ren.random.seed(7)
+    assert error.equals(Poly.rand(noise_dist, ct.ring, device=ct.device))
     assert 0 < max(abs(c) for c in error.to_centered_list()) <= noise_dist.coeff_inf_norm_bound()
     with public_keys.context():
         slot_error = max(abs(value) for value in decode(Plaintext(m=error, noise_info=partial.noise_info)))
@@ -232,10 +228,10 @@ def test_partial_decryption_uses_supplied_flooding(public_keys, prepared, thresh
 @pytest.mark.parametrize("sigma", [0, -1, float("inf"), float("-inf"), float("nan")])
 def test_partial_decryption_rejects_invalid_flooding_before_sampling(public_keys, prepared, sigma):
     share = generate_secret(public_keys.params)
-    rng = rng_from_int_seed(7)
+    ren.random.seed(7)
     with public_keys.replace(sk=share).context(), pytest.raises(ValueError, match="finite and positive"):
-        partial_decrypt(prepared, flooding_std_dev=sigma, rng=rng)
-    assert rng.reserve() == 0
+        partial_decrypt(prepared, flooding_std_dev=sigma)
+    assert global_rng().reserve() == 0
 
 
 def test_decrypt_uses_each_partials_noise_metadata(keys):
@@ -617,22 +613,6 @@ def test_round1_share_owns_galois_mapping_and_pickles():
             value.galois_keys[elt] = value.galois_keys[elt]  # ty: ignore[invalid-assignment]
 
 
-@pytest.mark.parametrize("stage", ["round1", "round1_generate", "round2"])
-def test_dkg_rejects_wrong_rng_device_before_sampling(threshold_dkg_rounds, stage):
-    dkg, states, _, _, round2_input, _ = threshold_dkg_rounds
-    dkg = tree.replace(dkg, lambda poly: poly.to("cuda:999"), leaf=Poly)
-    state = states[0].to("cuda:999")
-    rng = ChaChaRng("python", bytes(32))
-    with pytest.raises(ParameterMismatchError, match="RNG on python"):
-        if stage == "round1":
-            dkg.round1(state.secret, rng=rng)
-        elif stage == "round1_generate":
-            dkg.round1(rng=rng)
-        else:
-            dkg.round2(state, round2_input.to("cuda:999"), rng=rng)
-    assert rng.reserve() == 0
-
-
 def test_additive_dkg_without_transport_level():
     params = CKKSParams.generate_prefix(log_n=10, depth=0, log_precision=40, log_range=0, dtype=dtypes.uint32, security=None)
     dkg = Dkg(params, SEED, multiparty=MultipartyParams(num_parties=2))
@@ -719,8 +699,10 @@ def test_dkg_round2_does_not_use_transport_secret(threshold_dkg_rounds):
     state = states[0]
     assert state.transport_secret is not None
     moved = replace(state, transport_secret=state.transport_secret.to("cuda:999"))
-    expected = dkg.round2(state, round2_input, rng=ChaChaRng(dkg.device, bytes(32)))
-    actual = dkg.round2(moved, round2_input, rng=ChaChaRng(dkg.device, bytes(32)))
+    ren.random.seed(11)
+    expected = dkg.round2(state, round2_input)
+    ren.random.seed(11)
+    actual = dkg.round2(moved, round2_input)
     assert all(a.equals(b) for a, b in zip(actual.polys(), expected.polys(), strict=True))
 
 
@@ -767,7 +749,7 @@ def test_additive_dkg_finish_preserves_share_placement(threshold_dkg_rounds):
         ("round2", "ring", ParameterMismatchError, "ring"),
         ("aggregate2", "ring", ParameterMismatchError, "ring"),
         ("finish", "ring", ParameterMismatchError, "ring"),
-        ("round2", "device", ParameterMismatchError, "public key is on cuda:999"),
+        ("round2", "device", ParameterMismatchError, "round 2 input is on cuda:999"),
         ("aggregate2", "device", ValueError, "device mismatch"),
         ("finish", "device", ValueError, "device mismatch"),
     ],
@@ -1129,17 +1111,21 @@ class TestMultipartyDKG_3(BaseTestMultipartyDKG):
             expected_values = decode(decrypt(ct_prod, secret=self.group_sk), self.params.slot_count)
 
         sigma = self._sigma(prepared)
+        noise_dist = DiscreteGaussian(prepared.ring.n, Fraction(ceil(sigma)))
+        ren.random.seed(7)
+        expected_noise = [Poly.rand(noise_dist, prepared.ring, device=prepared.device) for _ in parties]
+        ren.random.seed(7)
         partials = []
-        for party in sorted(parties):
+        for party, noise in zip(sorted(parties), expected_noise, strict=True):
             partial = self._partial_decrypt(prepared, party, parties, flooding_std_dev=sigma)
             assert partial.d.ring == prepared.ring
             secret = self._participant_keys(party).sk
             assert secret is not None
             s = secret.to_quotient_ring(prepared.ring)
             diff = partial.d - prepared.a * s
-            max_abs = max(abs(c) for c in diff.to_centered_list())
             # Flooding noise must not scale with the ciphertext level.
-            assert 3 * sigma < max_abs <= 13 * sigma
+            assert diff.equals(noise)
+            assert max(abs(c) for c in diff.to_centered_list()) <= 13 * sigma
             partials.append(partial)
 
         with self.ctx:
@@ -1293,15 +1279,23 @@ def test_dkg_aggregation_and_recovery_replay_with_new_private_state(threshold):
 
 
 @pytest.mark.parametrize("threshold", [None, 2])
-def test_dkg_rounds_use_explicit_randomness(threshold):
+def test_dkg_rounds_draw_fresh_private_randomness(threshold):
     params = CKKSParams.generate_prefix(log_n=10, depth=1, log_precision=40, log_range=0, dtype=dtypes.uint32, security=None)
     dkg = Dkg(params, SEED, multiparty=MultipartyParams(num_parties=2, threshold=threshold))
     secrets = [generate_secret(params) for _ in range(2)]
-    (state1, share1), (state2, share2), (_, different) = [dkg.round1(secrets[0], rng=rng_from_int_seed(seed)) for seed in (11, 11, 12)]
+    ren.random.seed(11)
+    state1, share1 = dkg.round1(secrets[0])
+    _, different = dkg.round1(secrets[0])
+    ren.random.seed(11)
+    state2, share2 = dkg.round1(secrets[0])
     assert all(a.equals(b) for a, b in zip(state1.polys(share1), state2.polys(share2), strict=True))
     assert not share1.public_key_body.equals(different.public_key_body)
     keys, round2_input = dkg.aggregate_round1([share1, dkg.round1(secrets[1])[1]])
-    first, second, different = [dkg.round2(state1, round2_input, rng=rng_from_int_seed(seed)) for seed in (11, 11, 12)]
+    ren.random.seed(12)
+    first = dkg.round2(state1, round2_input)
+    different = dkg.round2(state1, round2_input)
+    ren.random.seed(12)
+    second = dkg.round2(state1, round2_input)
     assert all(a.equals(b) for a, b in zip(first.polys(), second.polys(), strict=True))
     assert any(not a.equals(b) for a, b in zip(first.polys(), different.polys(), strict=True))
 
@@ -1310,9 +1304,12 @@ def test_dkg_rounds_use_explicit_randomness(threshold):
 def test_dkg_round1_samples_contribution_from_private_rng(threshold):
     params = small_params()
     dkg = Dkg(params, SEED, multiparty=MultipartyParams(num_parties=2, threshold=threshold))
-    state, share = dkg.round1(rng=rng_from_int_seed(17))
-    repeated_state, repeated_share = dkg.round1(rng=rng_from_int_seed(17))
+    ren.random.seed(17)
+    state, share = dkg.round1()
+    ren.random.seed(17)
+    repeated_state, repeated_share = dkg.round1()
     assert all(a.equals(b) for a, b in zip(state.polys(share), repeated_state.polys(repeated_share), strict=True))
     other = Dkg(params, SEED + 1, multiparty=dkg.multiparty)
-    assert other.round1(rng=rng_from_int_seed(17))[0].secret.equals(state.secret)
-    assert not dkg.round1(rng=rng_from_int_seed(18))[0].secret.equals(state.secret)
+    ren.random.seed(17)
+    assert other.round1()[0].secret.equals(state.secret)
+    assert not dkg.round1()[0].secret.equals(state.secret)
