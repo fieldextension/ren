@@ -216,8 +216,8 @@ class Poly(OpMixin):
                     raise TypeError(f"Poly requires a ring for ringless node {data.op}")
                 if data.dtype not in {dtypes.weakint, ring.dtype}:
                     raise ValueError(f"node dtype {data.dtype} does not match ring dtype {ring.dtype}")
-                if data.op in {Op.BUFFER, Op.BUFFER_VIEW} and (size := data._storage_size()) != ring.storage_size:
-                    raise ValueError(f"buffer size {size} does not match ring storage size {ring.storage_size}")
+                if data.op in {Op.BUFFER, Op.BUFFER_VIEW, Op.EXTERN} and data.size != ring.storage_size:
+                    raise ValueError(f"buffer size {data.size} does not match ring storage size {ring.storage_size}")
                 data = data.as_ring(ring, data.domain or Domain.COEFF)
             elif ring is not None and ring != node_ring:
                 raise ValueError(f"ring does not match node ring: {ring} != {node_ring}")

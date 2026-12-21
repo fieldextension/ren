@@ -26,6 +26,7 @@ from flint import acb, arb
 _SCALARS = (Number, str, bytes, bytearray, range, Path, Enum, np.generic, acb, arb, type(None), type)
 _DISALLOW_INSTANTIATION = 1 << 7  # CPython's Py_TPFLAGS_DISALLOW_INSTANTIATION.
 type _Rebuild = Callable[[Sequence[Any]], Any]
+type _LeafType[T] = type[T] | tuple[type[T], ...]
 type _Read = Callable[[Sequence[Any]], Sequence[Any]]
 type _Memo[T] = dict[int, tuple[object, T | None]]  # Sources stay alive until the walk ends.
 
@@ -55,14 +56,14 @@ class Spec[Root]:
         return values[self.count if self.template else 0]
 
 
-def collect[Leaf](*roots: object, leaf: type[Leaf]) -> list[Leaf]:
+def collect[Leaf](*roots: object, leaf: _LeafType[Leaf]) -> list[Leaf]:
     """Collect selected positions in storage order, visiting shared containers once."""
     leaves, seen = [], {}
     _collect(roots, leaves, seen, leaf)
     return leaves
 
 
-def extract[Root, Leaf](value: Root, *, leaf: type[Leaf]) -> tuple[list[Leaf], Spec[Root]]:
+def extract[Root, Leaf](value: Root, *, leaf: _LeafType[Leaf]) -> tuple[list[Leaf], Spec[Root]]:
     """Return selected values and a reusable reconstruction plan that does not retain them.
 
     Plans keep each __tree_reduce__ rebuild, so it must not reference its source
@@ -73,7 +74,7 @@ def extract[Root, Leaf](value: Root, *, leaf: type[Leaf]) -> tuple[list[Leaf], S
     return leaves, Spec(len(leaves), tuple(reversed(template)), tuple(steps))
 
 
-def replace[Root, Leaf](value: Root, fn: Callable[[Leaf], Leaf], *, leaf: type[Leaf]) -> Root:
+def replace[Root, Leaf](value: Root, fn: Callable[[Leaf], Leaf], *, leaf: _LeafType[Leaf]) -> Root:
     """Apply fn per selected position and rebuild changed parents.
 
     Replacements are terminal. The callback must not mutate the input. Reconstruction
@@ -84,7 +85,7 @@ def replace[Root, Leaf](value: Root, fn: Callable[[Leaf], Leaf], *, leaf: type[L
     return cast(Root, fn(value)) if isinstance(value, leaf) else _replace(value, fn, {}, leaf)
 
 
-def _array(value: np.ndarray | np.void, leaf: type) -> None:
+def _array(value: np.ndarray | np.void, leaf: _LeafType[Any]) -> None:
     if value.dtype.hasobject:
         if isinstance(value, np.void):
             raise TypeError("NumPy object arrays may only contain scalars")
@@ -96,14 +97,15 @@ def _array(value: np.ndarray | np.void, leaf: type) -> None:
 
 
 @lru_cache(maxsize=256)
-def _layout(cls: type, leaf: type) -> _Layout | None:
+def _layout(cls: type, leaf: _LeafType[Any]) -> _Layout | None:
     if cls in (list, tuple, set, frozenset):
         return _Layout(iter, lambda value: (tuple(value), cls))
     if cls in (dict, MappingProxyType):
 
         def keys(value):
             if collect(*value, leaf=leaf):
-                raise TypeError(f"mapping keys cannot contain {leaf.__name__}s")
+                names = " or ".join(f"{cls.__name__}s" for cls in leaf) if isinstance(leaf, tuple) else f"{leaf.__name__}s"
+                raise TypeError(f"mapping keys cannot contain {names}")
             return sorted(value)
 
         def decompose_mapping(value):
@@ -181,7 +183,7 @@ def _layout(cls: type, leaf: type) -> _Layout | None:
     return _Layout(children, decompose_record)
 
 
-def _collect[Leaf](values: Iterable[object], leaves: list[Leaf], seen: dict[int, object | None], leaf: type[Leaf]) -> None:
+def _collect[Leaf](values: Iterable[object], leaves: list[Leaf], seen: dict[int, object | None], leaf: _LeafType[Leaf]) -> None:
     for value in values:
         if isinstance(value, leaf):
             leaves.append(value)
@@ -196,7 +198,7 @@ def _collect[Leaf](values: Iterable[object], leaves: list[Leaf], seen: dict[int,
 
 
 def _capture[Leaf](
-    value: object, leaves: list[Leaf], template: list[Any], steps: list[tuple[int, _Rebuild, _Read]], memo: _Memo[int], leaf: type[Leaf]
+    value: object, leaves: list[Leaf], template: list[Any], steps: list[tuple[int, _Rebuild, _Read]], memo: _Memo[int], leaf: _LeafType[Leaf]
 ) -> int:
     if isinstance(value, leaf):
         leaves.append(value)
@@ -218,7 +220,7 @@ def _capture[Leaf](
     return -len(template)
 
 
-def _replace[Leaf](value: Any, fn: Callable[[Leaf], Leaf], memo: _Memo[Any], leaf: type[Leaf]) -> Any:
+def _replace[Leaf](value: Any, fn: Callable[[Leaf], Leaf], memo: _Memo[Any], leaf: _LeafType[Leaf]) -> Any:
     if (oid := id(value)) in memo:
         if (result := memo[oid][1]) is None:
             raise ValueError("containers cannot contain cycles")

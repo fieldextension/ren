@@ -98,7 +98,7 @@ def test_poly_rejects_ringless_node_with_mismatched_dtype():
         Poly(Node.const(3, dtype=dtypes.uint64), ring)
 
 
-@pytest.mark.parametrize("op", [Op.BUFFER, Op.BUFFER_VIEW])
+@pytest.mark.parametrize("op", [Op.BUFFER, Op.BUFFER_VIEW, Op.EXTERN])
 @pytest.mark.parametrize("delta", [-1, 1])
 def test_poly_rejects_ringless_buffer_with_mismatched_size(op, delta):
     ring = large_prime_ring(4)
@@ -107,6 +107,8 @@ def test_poly_rejects_ringless_buffer_with_mismatched_size(op, delta):
     if op is Op.BUFFER_VIEW:
         source = Node.new_buffer("python", size=ring.storage_size + 2, dtype=ring.dtype)
         node = source.view(size, 1)
+    elif op is Op.EXTERN:
+        node = node.as_extern(0)
 
     with pytest.raises(ValueError, match="buffer size .* does not match ring storage size"):
         Poly(node, ring)
