@@ -1,13 +1,16 @@
 import shlex
 import shutil
+import struct
 import subprocess
 
 import pytest
 
 import ren
+from ren import tree
 from ren.ckks import decrypt, encode, encrypt, keygen
 from ren.context import getenv
 from ren.device import Device
+from ren.dtype import dtypes
 from ren.ir import Node
 from ren.poly import Poly
 from tests.ckks.params import small_params
@@ -21,7 +24,7 @@ pytestmark = pytest.mark.skipif(shutil.which(CC[0]) is None, reason="requires a 
 def _build(tmp_path, fn, *args, outputs=1, **kwargs):
     for name, source in ren.export(fn, *args, name="test", **kwargs).items():
         (tmp_path / name).write_text(source)
-    inputs = len(ren.PolyContainer.polys(args, kwargs))
+    inputs = len(tree.collect(args, kwargs, leaf=(Poly, Node)))
     count = inputs + outputs
     sizes = ", ".join(f"ren_test_slot{i}_bytes" for i in range(count))
     (tmp_path / "caller.c").write_text(f"""
@@ -66,6 +69,19 @@ def test_decrypt(tmp_path):
             data.extend(p.tobytes())
         expected.extend(decrypt(ct, secret=secret).m.tobytes())
     assert run(data) == expected
+
+
+def test_raw_coefficients_and_polynomial(tmp_path):
+    ring = mixed_prime_ring(16)
+    x = Poly(list(range(16)), ring, device="c").realize()
+    words = Node.new_buffer("c", ring.n, dtypes.uint32)
+
+    def add(p, coefficients):
+        return p + Poly(Node.coeffs_to_rns(coefficients, ring, 1))
+
+    run = _build(tmp_path, add, x, words)
+    values = list(range(-8, 8))
+    assert run(x.tobytes() + struct.pack("<16i", *values)) == (x + Poly(values, ring, device="c")).tobytes()
 
 
 def test_multiple_ring_specializations(tmp_path):

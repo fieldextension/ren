@@ -3,6 +3,7 @@
 from collections.abc import Callable
 import re
 
+from ren import tree
 from ren.container import PolyContainer
 from ren.device import Device
 from ren.engine.jit import jit
@@ -15,10 +16,11 @@ def export(fn: Callable, /, *args, target: str = "c", name: str | None = None, *
     """Generate a standalone C source file and header for `fn`.
 
     Each example Poly fixes the ring and domain of one input. The C caller
-    supplies its value at runtime. Other arguments are fixed at export time.
+    supplies its value at runtime. For raw inputs, pass a buffer node with
+    the desired dtype and element count. Other arguments are fixed at export time.
 
-    Pass input buffers in `PolyContainer.polys(args, kwargs)` order and provide
-    one buffer per distinct output. The header gives the sizes in bytes.
+    Pass input buffers in the order returned by `tree.collect(args, kwargs, leaf=(Poly, Node))`.
+    Provide one buffer per distinct output. The header gives the sizes in bytes.
 
     For C, put the inputs first in `slots[]`, followed by the outputs. Pass
     the scratch buffer separately. For CUDA, pass separate input and output
@@ -40,13 +42,18 @@ def export(fn: Callable, /, *args, target: str = "c", name: str | None = None, *
     else:
         raise ValueError(f"unsupported export target: {target}")
 
-    inputs, spec = PolyContainer.flatten((args, kwargs))
-    realize(*inputs)
-    slots = [Node(Op.EXTERN, p.ring.dtype, arg=ParamArg(i, p.ring.storage_size, device)) for i, p in enumerate(inputs)]
-    with Device.scope(device), runtime_seed(device, len(slots)) as seed:
-        examples = (Poly(slot.as_ring(p.ring, p.domain)) for slot, p in zip(slots, inputs, strict=True))
+    inputs, spec = tree.extract((args, kwargs), leaf=(Poly, Node))
+    realize(*(p for p in inputs if isinstance(p, Poly)))
+    args_in = []
+    examples = []
+    for i, p in enumerate(inputs):
+        dtype, size = (p.ring.dtype, p.ring.storage_size) if isinstance(p, Poly) else (p.dtype, p.size)
+        slot = Node(Op.EXTERN, dtype, arg=ParamArg(i, size, device))
+        args_in.append(Node.param(i, slot))
+        examples.append(Poly(slot.as_ring(p.ring, p.domain)) if isinstance(p, Poly) else slot)
+    with Device.scope(device), runtime_seed(device, len(inputs)) as seed:
         args, kwargs = spec.unflatten(examples)
-        linear, ret, params = jit(fn).capture(args, kwargs, len(slots) + 1)
+        linear, ret, params = jit(fn).capture(args, kwargs, len(inputs) + 1)
 
     if any(call.device != device for call in linear.src):
         raise ValueError("export requires all calls to run on the target device")
@@ -54,6 +61,5 @@ def export(fn: Callable, /, *args, target: str = "c", name: str | None = None, *
     if any(p.node.base not in params for p in PolyContainer.polys(ret)) or any(n.op is Op.BUFFER for n in nodes):
         raise ValueError("pass captured buffers as explicit export arguments")
 
-    args_in = [Node.param(i, slot) for i, slot in enumerate(slots)]
     key = Node.param(seed.arg.slot, seed)
     return generate(name, linear, args_in, list(params.values()), key if key in nodes else None)
