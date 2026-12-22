@@ -14,7 +14,7 @@ _PRELUDE = """\
 #define REN_BITREVERSE_H
 #include <stdbool.h>
 
-static inline unsigned long long ren_bitreverse64(unsigned long long x) {
+static inline __attribute__((unused)) unsigned long long bitreverse64(unsigned long long x) {
   x = ((x >> 1) & 0x5555555555555555ULL) | ((x & 0x5555555555555555ULL) << 1);
   x = ((x >> 2) & 0x3333333333333333ULL) | ((x & 0x3333333333333333ULL) << 2);
   x = ((x >> 4) & 0x0F0F0F0F0F0F0F0FULL) | ((x & 0x0F0F0F0F0F0F0F0FULL) << 4);
@@ -27,10 +27,10 @@ static inline unsigned long long ren_bitreverse64(unsigned long long x) {
 class CRenderer(CStyleRenderer):
     compiler = CCompiler()
     call_lowering = lowering.call_lowering
-    supported_dtypes = frozenset({dtypes.bool, dtypes.index, dtypes.uint32, dtypes.uint64, dtypes.uint128})
+    supported_dtypes = CStyleRenderer.supported_dtypes | {dtypes.uint128}
     _rules = (
         rules([
-            (pat.n(Op.BITREVERSE, pat.x), lambda n, x, values: f"(ren_bitreverse64({values[x]}) >> (64 - {n.arg}))"),
+            (pat.n(Op.BITREVERSE, pat.x), lambda n, x, values: f"(bitreverse64({values[x]}) >> (64 - {n.arg}))"),
         ])
         + cstyle_rules
     )
@@ -40,7 +40,7 @@ class CRenderer(CStyleRenderer):
         tables, params, lines = self.render_body(nodes)
         return "\n".join([
             _PRELUDE,
-            f"void {sink.arg.name}({params}) {{",
+            f"REN_KERNEL void {sink.arg.name}({params}) {{",
             *(f"  static const {decl}" for decl in tables),
             f"  for (unsigned long long idx = 0; idx < {iteration_size(nodes)}ULL; idx++) {{",
             *(f"    {line}" for line in lines),

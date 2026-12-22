@@ -1,5 +1,6 @@
 from collections.abc import Sequence
 
+from ren.dtype import dtypes
 from ren.engine.pattern import Pat, pat
 from ren.ir import Node, Op
 from ren.ir.node import KernelInfo, ProgramInfo
@@ -28,4 +29,8 @@ def specialized(op: Op | set[Op]) -> Pat:
     return pat.kernel.sink(pat.out(Op.PARAM).store(pat.node(op)))
 
 
-__all__ = ["program", "specialized"]
+def u64(value: int) -> Node:
+    return Node.const(value, dtypes.uint64)
+
+
+__all__ = ["program", "specialized", "u64"]

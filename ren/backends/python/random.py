@@ -4,12 +4,10 @@ import numpy as np
 from ren.dtype import to_np_dtype
 import ren.montgomery as mont
 from ren.polydist import DiscreteGaussian, PolyDist, SparseTernary, Ternary, UniformBounded, UniformModQ
+from ren.random import CHACHA_BLOCK_LIMIT
 from ren.ring import RingSpec
 from ren.rns import _encoded_rns_coeffs
 from ren import tables
-
-
-_CHACHA_BLOCK_LIMIT = 1 << 32
 
 
 def rand(dist: PolyDist, ring: RingSpec, *, key: bytes, stream_id: int) -> np.ndarray:
@@ -41,8 +39,7 @@ def rand(dist: PolyDist, ring: RingSpec, *, key: bytes, stream_id: int) -> np.nd
             return _encoded_rns_coeffs(values, ring)
 
         case UniformModQ(n=n):
-            rns_coeffs = np.empty(n * len(ring.moduli), dtype=to_np_dtype(ring.dtype))
-            sample_count = n * len(ring.moduli)
+            rns_coeffs = np.empty(ring.storage_size, dtype=to_np_dtype(ring.dtype))
             for ring_idx, modulus in enumerate(ring.moduli):
                 start = ring_idx * n
                 rns_coeffs[start : start + n] = _uniform_samples(
@@ -50,7 +47,7 @@ def rand(dist: PolyDist, ring: RingSpec, *, key: bytes, stream_id: int) -> np.nd
                     stream_id,
                     start=start,
                     count=n,
-                    stride=sample_count,
+                    stride=ring.storage_size,
                     modulus=modulus,
                 )
             return rns_coeffs
@@ -74,7 +71,7 @@ def _chacha_blocks(key: bytes, stream_id: int, start: int, count: int) -> np.nda
         raise ValueError("stream_id must fit in 64 bits")
     if start < 0 or count < 0:
         raise ValueError("ChaCha20 block range must be nonnegative")
-    if start + count > _CHACHA_BLOCK_LIMIT:
+    if start + count > CHACHA_BLOCK_LIMIT:
         raise OverflowError("ChaCha20 stream exhausted")
     if count == 0:
         return np.empty((0, 16), dtype=np.uint32)

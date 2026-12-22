@@ -15,7 +15,7 @@ _THREAD_IDX_1D = "blockIdx.x * blockDim.x + threadIdx.x"
 
 
 class CUDARenderer(CStyleRenderer):
-    supported_dtypes = frozenset({dtypes.bool, dtypes.index, dtypes.uint32, dtypes.uint64, dtypes.uint128})
+    supported_dtypes = CStyleRenderer.supported_dtypes | {dtypes.uint128}
     _rules = (
         rules([
             # A register is local to the thread, so only buffer reads go through __ldg.

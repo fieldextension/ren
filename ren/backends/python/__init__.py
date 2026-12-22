@@ -6,7 +6,7 @@ import numpy as np
 
 from ren.ir.node import python_alu
 import ren.montgomery as mont
-from ren.allocator import Allocator, BufferSpec
+from ren.allocator import HostAllocator
 from ren.backend import Backend
 from ren.dtype import DType, dtypes, to_np_dtype
 from ren.engine.codegen import linearize
@@ -145,29 +145,6 @@ class PythonProgram:
             position += 1
 
 
-class PythonAllocator(Allocator[memoryview]):
-    def _alloc(self, nbytes: int, options: BufferSpec) -> memoryview:
-        return memoryview(bytearray(nbytes))
-
-    def as_buffer(self, buf: Any, nbytes: int) -> memoryview:
-        mv = buf if isinstance(buf, memoryview) else memoryview(buf)
-        if len(mv) != nbytes:
-            mv = mv[:nbytes]
-        return mv if mv.format == "B" else mv.cast("B")
-
-    def _copyin(self, buf: memoryview, src: memoryview) -> None:
-        buf[:] = src
-
-    def _copyout(self, dest: memoryview, buf: memoryview) -> None:
-        dest[:] = buf
-
-    def _offset(self, buf: memoryview, size: int, offset: int) -> memoryview:
-        return buf[offset : offset + size]
-
-    def transfer(self, dest: memoryview, src: memoryview, size: int, src_dev, dest_dev) -> None:
-        dest[:size] = src[:size]
-
-
 class PythonRenderer:
     call_lowering = None
     compiler = None
@@ -184,11 +161,11 @@ class PythonBackend(Backend):
     device = "python"
 
     def __init__(self) -> None:
-        self._allocator = PythonAllocator()
+        self._allocator = HostAllocator()
         self._make_kernel_cache: dict[Node, PythonProgram] = {}
 
     @property
-    def allocator(self) -> PythonAllocator:
+    def allocator(self) -> HostAllocator:
         return self._allocator
 
     def synchronize(self) -> None:

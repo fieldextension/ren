@@ -5,23 +5,22 @@
 // Block b of stream s is the RFC 8439
 // block with 32-bit counter b and nonce (s low, s high, 0), matching the python
 // backend's cryptography ChaCha20 stream.
-static inline unsigned int ren_rotl32(unsigned int v, unsigned int c) {
+static inline unsigned int rotl32(unsigned int v, unsigned int c) {
   return (v << c) | (v >> (32 - c));
 }
 
 #define REN_QUARTERROUND(a, b, c, d)                                           \
   x[a] += x[b];                                                                \
-  x[d] = ren_rotl32(x[d] ^ x[a], 16);                                          \
+  x[d] = rotl32(x[d] ^ x[a], 16);                                              \
   x[c] += x[d];                                                                \
-  x[b] = ren_rotl32(x[b] ^ x[c], 12);                                          \
+  x[b] = rotl32(x[b] ^ x[c], 12);                                              \
   x[a] += x[b];                                                                \
-  x[d] = ren_rotl32(x[d] ^ x[a], 8);                                           \
+  x[d] = rotl32(x[d] ^ x[a], 8);                                               \
   x[c] += x[d];                                                                \
-  x[b] = ren_rotl32(x[b] ^ x[c], 7);
+  x[b] = rotl32(x[b] ^ x[c], 7);
 
-static inline void ren_chacha20(unsigned int x[16], const unsigned int *key,
-                                unsigned long long stream_id,
-                                unsigned int block) {
+static inline void chacha20(unsigned int x[16], const unsigned int *key,
+                            unsigned long long stream_id, unsigned int block) {
   x[0] = 0x61707865U;
   x[1] = 0x3320646eU;
   x[2] = 0x79622d32U;
@@ -57,19 +56,19 @@ static inline void ren_chacha20(unsigned int x[16], const unsigned int *key,
 #undef REN_QUARTERROUND
 
 // Bit-to-sample mappings shared by the ChaCha stream consumers.
-static inline int ren_ternary(unsigned int word) {
+static inline int ternary(unsigned int word) {
   return (int)(word & 1) - (int)((word >> 1) & 1);
 }
 
-static inline int ren_sparse_sign(unsigned int word) {
+static inline int sparse_sign(unsigned int word) {
   return 1 - 2 * (int)(word >> 31);
 }
 
 // Accept a uniform residue only from a complete bucket of [0, 2^128).
 // The caller owns stream advancement.
-static inline int ren_uniform_accept(const unsigned int words[4],
-                                     unsigned long long modulus,
-                                     unsigned long long *out) {
+static inline int uniform_accept(const unsigned int words[4],
+                                 unsigned long long modulus,
+                                 unsigned long long *out) {
   const unsigned __int128 value =
       (unsigned __int128)words[0] | (unsigned __int128)words[1] << 32 |
       (unsigned __int128)words[2] << 64 | (unsigned __int128)words[3] << 96;
@@ -78,8 +77,7 @@ static inline int ren_uniform_accept(const unsigned int words[4],
 }
 
 // The residue of the signed integer v in [0, p).
-static inline unsigned long long ren_signed_mod(long long v,
-                                                unsigned long long p) {
+static inline unsigned long long signed_mod(long long v, unsigned long long p) {
   const unsigned long long r =
       (v < 0 ? 0ULL - (unsigned long long)v : (unsigned long long)v) % p;
   return (v < 0 && r != 0) ? p - r : r;
@@ -87,28 +85,27 @@ static inline unsigned long long ren_signed_mod(long long v,
 
 // Block `block` of the stream. The lowering bounds the blocks a draw needs, so
 // only an unlucky run of rejections can reach the end of the stream.
-static inline void ren_chacha_block(unsigned int out[16],
-                                    const unsigned int *key,
-                                    unsigned long long stream_id,
-                                    unsigned long long block) {
+static inline void chacha_block(unsigned int out[16], const unsigned int *key,
+                                unsigned long long stream_id,
+                                unsigned long long block) {
   if (block >= (1ULL << 32))
     __builtin_trap();
-  ren_chacha20(out, key, stream_id, (unsigned int)block);
+  chacha20(out, key, stream_id, (unsigned int)block);
 }
 
 // A uniform value in [0, modulus): the first 128 bits of block `block`
 // (little-endian) reduced mod modulus, retried `stride` blocks ahead while
 // they fall in the incomplete top bucket of [0, 2^128).
-static inline unsigned long long ren_uniform(const unsigned int *key,
-                                             unsigned long long stream_id,
-                                             unsigned long long block,
-                                             unsigned long long stride,
-                                             unsigned long long modulus) {
+static inline unsigned long long uniform(const unsigned int *key,
+                                         unsigned long long stream_id,
+                                         unsigned long long block,
+                                         unsigned long long stride,
+                                         unsigned long long modulus) {
   for (;; block += stride) {
     unsigned int w[16];
     unsigned long long out;
-    ren_chacha_block(w, key, stream_id, block);
-    if (ren_uniform_accept(w, modulus, &out))
+    chacha_block(w, key, stream_id, block);
+    if (uniform_accept(w, modulus, &out))
       return out;
   }
 }

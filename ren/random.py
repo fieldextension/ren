@@ -13,6 +13,12 @@ from ren.ir import Node, Op, ParamArg
 
 
 _DERIVE_DOMAIN = b"ren/chacha20/derive/v1"
+CHACHA_BLOCK_LIMIT = 1 << 32
+
+
+def validate_chacha_blocks(blocks: int) -> None:
+    if blocks > CHACHA_BLOCK_LIMIT:
+        raise ValueError("Random operation exceeds the ChaCha20 block counter")
 
 
 class ChaChaRng:

@@ -275,6 +275,13 @@ class RescaleTables:
         self.added_prod = prod(p for p in dst.moduli if p not in positions)
         self.base_change = base_change(self.removed, dst)
 
+    @cached_property
+    def index_tables(self) -> tuple[Node, Node]:
+        removed = np.array(self.removed_src_indices, dtype=np.uint32)
+        # Rescale kernels use UINT32_MAX for primes that only occur in the destination.
+        dst = np.array([i if i is not None else 0xFFFFFFFF for i in self.dst_src_indices], dtype=np.uint32)
+        return _table(removed), _table(dst)
+
     @property
     def added_prod_removed_mont(self) -> Node:
         return ring(self.removed).encoded_scalar(self.added_prod)

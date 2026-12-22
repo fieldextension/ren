@@ -64,6 +64,7 @@ class CStyleRenderer:
     Targets supply the function around the statements and add rules for the spellings that differ.
     """
 
+    supported_dtypes = frozenset({dtypes.bool, dtypes.index, dtypes.uint32, dtypes.uint64})
     _rules = cstyle_rules
 
     def render_body(self, nodes: Sequence[Node]) -> tuple[list[str], str, list[str]]:
