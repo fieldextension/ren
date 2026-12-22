@@ -12,12 +12,12 @@ from ren.ir.node import Node
 
 @dataclass(frozen=True, slots=True)
 class CProgram:
-    """Call a compiled C function with buffer pointers in signature order."""
+    """Call a compiled C function with buffer pointers and scalars in signature order."""
 
     func: Any
 
-    def __call__(self, args: Sequence[memoryview]) -> None:
-        self.func(*(ctypes.addressof(ctypes.c_char.from_buffer(buf)) for buf in args))
+    def __call__(self, args: Sequence[memoryview | int]) -> None:
+        self.func(*(arg if isinstance(arg, int) else ctypes.addressof(ctypes.c_char.from_buffer(arg)) for arg in args))
 
 
 class CBackend(Backend):
@@ -41,7 +41,7 @@ class CBackend(Backend):
         if (program := self._make_kernel_cache.get(body)) is None:
             sink, _, binary = body.src
             func = getattr(self._library(binary.arg), sink.arg.name)
-            func.argtypes = [ctypes.c_void_p] * len(body.arg.params)
+            func.argtypes = [ctypes.c_uint64 if p.is_scalar_param else ctypes.c_void_p for p in body.arg.params]
             func.restype = None
             program = self._make_kernel_cache[body] = CProgram(func)
         return program
