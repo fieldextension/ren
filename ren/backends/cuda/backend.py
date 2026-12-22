@@ -6,16 +6,13 @@ from functools import cache
 from typing import Any, ClassVar
 
 from ren.backend import Backend
+from ren.backends.native import kernel_argtypes
 from ren.context import DEBUG
-from ren.dtype import DType, dtypes
 from ren.ir.node import Node
 
 from . import api as cuda
 from .allocator import CUDAAllocator
 from .graph import CUDAGraphRunner
-
-
-_SCALAR_CTYPES: dict[DType, type[ctypes._SimpleCData]] = {dtypes.int32: ctypes.c_int, dtypes.uint64: ctypes.c_ulonglong}
 
 
 @dataclass(frozen=True)
@@ -142,8 +139,7 @@ class CUDABackend(Backend):
             _, _, binary = body.src
             func = self.function(*binary.arg)
             grid, block = self._launch_dims(func, info.threads, info.shared_mem) if info.threads else (info.global_size, info.local_size)
-            argtypes = tuple(_SCALAR_CTYPES[p.dtype] if p.is_scalar_param else ctypes.c_void_p for p in info.params)
-            launch = self._make_kernel_cache[body] = CUDAProgram(func, grid, block, info.shared_mem, self, argtypes)
+            launch = self._make_kernel_cache[body] = CUDAProgram(func, grid, block, info.shared_mem, self, kernel_argtypes(info.params))
         return launch
 
     @cache

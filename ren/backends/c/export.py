@@ -10,21 +10,14 @@ from ren.ir.call import program_bindings
 from ren.renderer.cstyle import c_array
 
 
-def _render(name: str, linear: Node) -> Node:
-    def namespace(call: Node) -> Node:
-        body = call.body
-        if body.op is Op.COPY:
-            return call
-        return body.replace(arg=replace(body.arg, name=f"{name}_{body.arg.name}")).call(*call.inputs)
-
-    linear = Node.linear(*map(namespace, linear.src))
+def _render(linear: Node) -> Node:
     programs = {}
     calls = []
     for call in prepare_linear(linear).src:
         if call.body.op is Op.SINK:
             body = call.body
             if body not in programs:
-                info = replace(body.arg, name=f"{body.arg.name}_{len(programs)}")
+                info = replace(body.arg, name=f"kernel_{len(programs)}")
                 programs[body] = render_kernel(body.replace(arg=info), Device.renderer_for("c"))
             call = programs[body].call(*call.inputs)
         calls.append(call)
@@ -36,7 +29,7 @@ def export_c(name: str, linear: Node, inputs: list[Node], outputs: list[Node], s
     if seed is not None:
         raise ValueError("the C backend does not support random draws")
     slots = {slot: i for i, slot in enumerate(inputs + outputs)}
-    linear = _render(name, linear)
+    linear = _render(linear)
     calls = linear.src
     nodes = linear.toposort()
     tables = [n for n in nodes if n.op is Op.TABLE]
@@ -69,7 +62,7 @@ def export_c(name: str, linear: Node, inputs: list[Node], outputs: list[Node], s
         f"#define {entry}_scratch_bytes {scratch}",
         f"{signature};",
     ]
-    code = [f'#include "{name}.h"', "#include <string.h>"]
+    code = [f'#include "{name}.h"', "#include <string.h>", "#define REN_KERNEL static __attribute__((unused))"]
     code.extend(src.arg for src in sources)
     for node, table in data.items():
         assert node.dtype.fmt is not None

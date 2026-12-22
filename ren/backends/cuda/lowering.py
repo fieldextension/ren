@@ -1,12 +1,12 @@
-from array import array
-from functools import cache, partial
+from functools import partial
 
 from ren import tables
-from ren.backends.lowering import program, specialized
+from ren.backends.lowering import program, specialized, u64
 from ren.dtype import DType, dtypes
 from ren.engine.pattern import RuleSet, rules
 from ren.ir import Node, Op
 from ren.polydist import DiscreteGaussian, SparseTernary, Ternary, UniformBounded, UniformModQ
+from ren.random import validate_chacha_blocks
 
 from .kernels import load_kernel
 from .ntt import _build_merge_ntt_schedule, _build_radix8_ntt_schedule
@@ -16,17 +16,8 @@ def _tpl(name: str, *args: str) -> str:
     return f"{name}<{', '.join(args)}>"
 
 
-def _u64(value: int) -> Node:
-    return Node.const(value, dtypes.uint64)
-
-
 def _i32(value: int) -> Node:
     return Node.const(value, dtypes.int32)
-
-
-def _validate_chacha_blocks(blocks: int) -> None:
-    if blocks > 1 << 32:
-        raise ValueError("Random operation exceeds the ChaCha20 block counter")
 
 
 def _lower_ntt(kernel: Node, out: Node, node: Node, *, arch: str) -> Node:
@@ -62,9 +53,9 @@ def _lower_random(kernel: Node, out: Node, node: Node) -> Node:
         return _tpl(name, ring.dtype.name, *(dtype.name for dtype in dtypes_))
 
     if isinstance(node.arg, UniformModQ):
-        _validate_chacha_blocks(n * num_primes)
-        args = (out, key, rt.primes, stream_id, _u64(n), _u64(num_primes))
-        return Node.linear(program(source, sampler_name("ren_random_uniform_mod_q"), args, outs=(0,), threads=n * num_primes))
+        validate_chacha_blocks(ring.storage_size)
+        args = (out, key, rt.primes, stream_id, u64(n), u64(num_primes))
+        return Node.linear(program(source, sampler_name("ren_random_uniform_mod_q"), args, outs=(0,), threads=ring.storage_size))
 
     montgomery = (rt.primes, rt.mont_p_inv, rt.mont_r2)
     match node.arg:
@@ -75,41 +66,35 @@ def _lower_random(kernel: Node, out: Node, node: Node) -> Node:
             sample_dtype = gaussian.base_sample_dtype
             combination = gaussian.sample_combination_table
             if combination is None:
-                _validate_chacha_blocks(n)
-                args = (out, key, *montgomery, stream_id, gaussian.base_sampler_table, _u64(n), _u64(num_primes))
+                validate_chacha_blocks(n)
+                args = (out, key, *montgomery, stream_id, gaussian.base_sampler_table, u64(n), u64(num_primes))
                 return Node.linear(program(source, sampler_name("ren_random_sample", sample_dtype), args, outs=(0,), threads=n))
-            _validate_chacha_blocks(n << (combination.size - 1))
             # The kernel uses warp shuffle to combine base samples, so it can't use more
             # than 2^5 threads per coefficient.  Each thread generates 2 base samples.
             if combination.size < 1 or combination.size > 6:
                 raise ValueError("Number of merge steps must be between 1 and 6")
             # Block size 128 is usually a decent choice, haven't actually profiled
             block = (1 << (combination.size - 1), 1 << (8 - combination.size))
-            args = (out, key, *montgomery, stream_id, gaussian.base_sampler_table, combination, _u64(n), _u64(num_primes), _u64(combination.size))
+            validate_chacha_blocks(n * block[0])
+            args = (out, key, *montgomery, stream_id, gaussian.base_sampler_table, combination, u64(n), u64(num_primes), u64(combination.size))
             name = sampler_name("ren_random_large_discrete_gaussian", sample_dtype)
             return Node.linear(program(source, name, args, outs=(0,), global_size=((n + block[1] - 1) // block[1],), local_size=block))
         case SparseTernary(h=h):
-            _validate_chacha_blocks((h + 15) // 16)
-            args = (out, key, *montgomery, stream_id, _u64(n), _u64(num_primes), _u64(h))
+            validate_chacha_blocks((h + 15) // 16)
+            args = (out, key, *montgomery, stream_id, u64(n), u64(num_primes), u64(h))
             return Node.linear(program(source, sampler_name("ren_random_sparse_ternary"), args, outs=(0,), global_size=(1,), local_size=(256,)))
         case Ternary():
-            _validate_chacha_blocks(n)
-            args = (out, key, *montgomery, stream_id, _u64(n), _u64(num_primes))
+            validate_chacha_blocks(n)
+            args = (out, key, *montgomery, stream_id, u64(n), u64(num_primes))
             return Node.linear(program(source, sampler_name("ren_random_ternary"), args, outs=(0,), threads=n))
         case UniformBounded(bound=bound):
             if bound >= 1 << 62:
                 raise ValueError("CUDA uniform bound must be less than 2^62")
-            _validate_chacha_blocks(n)
-            args = (out, key, *montgomery, stream_id, _u64(bound), _u64(n), _u64(num_primes))
+            validate_chacha_blocks(n)
+            args = (out, key, *montgomery, stream_id, u64(bound), u64(n), u64(num_primes))
             return Node.linear(program(source, sampler_name("ren_random_uniform_bounded"), args, outs=(0,), threads=n))
         case _:
             raise NotImplementedError(f"Unsupported distribution: {node.arg}")
-
-
-@cache
-def _indices(positions: tuple[int | None, ...]) -> Node:
-    # The mixed rescale kernel uses UINT32_MAX for destination-only primes.
-    return Node.table(dtypes.uint32, array("I", (i if i is not None else 0xFFFFFFFF for i in positions)).tobytes())
 
 
 def _lower_rescale(kernel: Node, out: Node, node: Node) -> Node:
@@ -118,9 +103,8 @@ def _lower_rescale(kernel: Node, out: Node, node: Node) -> Node:
     rescale = tables.rescale(src_ring, dst_ring)
     change = rescale.base_change
     mont = (src_rt.primes, dst_rt.primes, src_rt.mont_p_inv, dst_rt.mont_p_inv)
-    indices = (_indices(rescale.removed_src_indices), _indices(rescale.dst_src_indices))
     factors = (change.inv_src, change.mi_r2_scaled, change.prod_r2_scaled, rescale.inv_prod_mont)
-    args: tuple[Node, ...] = (node.src[0], out, _u64(src_ring.n), *mont, *indices, *factors)
+    args: tuple[Node, ...] = (node.src[0], out, u64(src_ring.n), *mont, *rescale.index_tables, *factors)
     if dst_ring.is_quotient_of(src_ring):
         name = "ren_rescale_quotient"
     else:

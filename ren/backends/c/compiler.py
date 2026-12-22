@@ -19,7 +19,7 @@ class CCompiler:
     """
 
     def __init__(self) -> None:
-        self.args = [*shlex.split(getenv("CC", "cc")), "-shared", "-fPIC", "-O2", "-x", "c", "-"]
+        self.args = [*shlex.split(getenv("CC", "cc")), "-shared", "-fPIC", "-O2", "-DREN_KERNEL=", "-x", "c", "-"]
 
     def _cache_path(self, src: str) -> Path:
         key = "\0".join([sys.platform, platform.machine(), *self.args, src])

@@ -5,8 +5,9 @@ from functools import cache
 import tempfile
 from typing import Any
 
+from ren.allocator import HostAllocator
 from ren.backend import Backend
-from ren.backends.python import PythonAllocator
+from ren.backends.native import kernel_argtypes
 from ren.ir.node import Node
 
 
@@ -24,11 +25,11 @@ class CBackend(Backend):
     device = "c"
 
     def __init__(self) -> None:
-        self._allocator = PythonAllocator()
+        self._allocator = HostAllocator()
         self._make_kernel_cache: dict[Node, CProgram] = {}
 
     @property
-    def allocator(self) -> PythonAllocator:
+    def allocator(self) -> HostAllocator:
         return self._allocator
 
     def synchronize(self) -> None:
@@ -41,7 +42,7 @@ class CBackend(Backend):
         if (program := self._make_kernel_cache.get(body)) is None:
             sink, _, binary = body.src
             func = getattr(self._library(binary.arg), sink.arg.name)
-            func.argtypes = [ctypes.c_uint64 if p.is_scalar_param else ctypes.c_void_p for p in body.arg.params]
+            func.argtypes = kernel_argtypes(body.arg.params)
             func.restype = None
             program = self._make_kernel_cache[body] = CProgram(func)
         return program

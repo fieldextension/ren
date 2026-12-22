@@ -8,6 +8,7 @@ import pytest
 
 from ren.backends.python import PythonBackend, PythonRenderer
 from ren.buffer import Buffer
+from ren.device import Device
 from ren.dtype import dtypes, to_np_dtype
 from ren.engine.codegen import to_program
 from ren.engine.realize import resolve_buffer
@@ -32,18 +33,18 @@ def test_python_kernel_releases_input_storage(readonly):
 
     def execute():
         data = np.arange(ring.n, dtype=to_np_dtype(ring.dtype))
-        source = Buffer("python", ring.nbytes).allocate(opaque=data)
-        output = Buffer("python", ring.nbytes).allocate(opaque=bytes(source.nbytes) if readonly else None)
+        source = memoryview(data).cast("B")
+        output = memoryview(bytes(ring.nbytes) if readonly else bytearray(ring.nbytes))
         if readonly:
             with pytest.raises(ValueError, match="read-only"):
-                kernel([output._buf, source._buf])
+                kernel([output, source])
         else:
-            kernel([output._buf, source._buf])
+            kernel([output, source])
         return weakref.ref(data), output
 
     source_ref, output = execute()
     assert source_ref() is None
-    assert np.frombuffer(output.as_buffer(), dtype=to_np_dtype(ring.dtype)).tolist() == ([0] * ring.n if readonly else [2 * i for i in range(ring.n)])
+    assert np.frombuffer(output, dtype=to_np_dtype(ring.dtype)).tolist() == ([0] * ring.n if readonly else [2 * i for i in range(ring.n)])
 
 
 def test_python_kernel_bounds_temporary_memory():
@@ -57,17 +58,17 @@ def test_python_kernel_bounds_temporary_memory():
     body = Node.sink(target.index(idx).store(value)).replace(arg=KernelInfo("python", ring))
     program = to_program(body, PythonRenderer())
     kernel = PythonBackend().make_kernel(program)
-    source = Buffer("python", ring.nbytes).allocate(opaque=np.arange(ring.n, dtype=to_np_dtype(ring.dtype)))
-    output = Buffer("python", ring.nbytes).allocate()
+    source = memoryview(np.arange(ring.n, dtype=to_np_dtype(ring.dtype))).cast("B")
+    output = memoryview(bytearray(ring.nbytes))
 
     tracemalloc.start()
     try:
-        kernel([output._buf, source._buf])
+        kernel([output, source])
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
 
-    assert np.frombuffer(output.as_buffer(), dtype=to_np_dtype(ring.dtype)).tolist() == [i * (1 << 32) for i in range(ring.n)]
+    assert np.frombuffer(output, dtype=to_np_dtype(ring.dtype)).tolist() == [i * (1 << 32) for i in range(ring.n)]
     # Allow indexing and arithmetic temporaries without retaining the 32-step chain.
     assert peak < 8 * source.nbytes
 
@@ -87,17 +88,17 @@ def test_python_kernel_preserves_modular_and_word_arithmetic(dtype):
     kernel = PythonBackend().make_kernel(program)
     left_values = [a for q in ring.moduli for a in (q - 1, 0, 1, q - 2)]
     right_values = [b for q in ring.moduli for b in (q - 2, q - 1, 3, q - 1)]
-    inputs = [Buffer("python", ring.nbytes).allocate(opaque=np.asarray(values, dtype=to_np_dtype(dtype))) for values in (left_values, right_values)]
-    output = Buffer("python", ring.nbytes).allocate()
+    inputs = [memoryview(np.asarray(values, dtype=to_np_dtype(dtype))).cast("B") for values in (left_values, right_values)]
+    output = memoryview(bytearray(ring.nbytes))
 
-    kernel([buf._buf for buf in (output, *inputs)])
+    kernel([output, *inputs])
 
     radix = 1 << (dtype.itemsize * 8)
     expected = []
     for i, (a, b) in enumerate(zip(left_values, right_values)):
         q = ring.moduli[i // ring.n]
         expected.append((a * b + a * b * pow(radix, -1, q) % q + constant * radix % q) % radix)
-    assert np.frombuffer(output.as_buffer(), dtype=to_np_dtype(ring.dtype)).tolist() == expected
+    assert np.frombuffer(output, dtype=to_np_dtype(ring.dtype)).tolist() == expected
 
 
 def test_reusable_multi_output_call_allocates_each_output_per_invocation():
@@ -194,12 +195,13 @@ def test_nested_view_cannot_hide_invalid_inner_range():
         resolve_buffer(binding, [node.buffer])
 
 
-@pytest.mark.parametrize("transfer", [False, True])
-def test_copy_from_materializes_view_source(monkeypatch: pytest.MonkeyPatch, transfer: bool):
-    source = Buffer("python", 4).copyin(memoryview(bytes([1, 2, 3, 4])))
+def test_copy_from_materializes_view_source():
+    source = Buffer(Device.DEFAULT, 4).copyin(memoryview(bytes([1, 2, 3, 4])))
     view = source.view(2, 1)
-    monkeypatch.setattr(source._allocator, "supports_transfer", transfer)
     snapshot = Buffer(view.device, view.nbytes).copy_from(view)
+    view.copyin(memoryview(bytes([5, 6])))
+    assert list(view.copyout(memoryview(bytearray(2)))) == [5, 6]
+    assert list(source.as_buffer()) == [1, 5, 6, 4]
     assert list(snapshot.as_buffer()) == [2, 3]
 
 

@@ -91,13 +91,8 @@ class Buffer:
         Copy data from a host memoryview into this buffer.
         """
         assert len(mv) * mv.itemsize == self.nbytes, f"size mismatch, {len(mv)=}, {mv.itemsize=} != {self.nbytes=}"
-        if self._base is not None and self.device == "python":
-            self._base.ensure_allocated()
-            base_mv = self._base.as_buffer()
-            base_mv[self.offset : self.offset + self.nbytes] = mv
-        else:
-            self.ensure_allocated()
-            self._allocator.copyin(self._buf, mv)
+        self.ensure_allocated()
+        self._allocator.copyin(self._buf, mv)
         return self
 
     def copyout(self, mv: memoryview) -> memoryview:
@@ -105,13 +100,8 @@ class Buffer:
         Copy data from this buffer into a host memoryview.
         """
         assert len(mv) * mv.itemsize == self.nbytes, f"size mismatch, {len(mv)=}, {mv.itemsize=} != {self.nbytes=}"
-        if self._base is not None and self.device == "python":
-            self._base.ensure_allocated()
-            base_mv = self._base.as_buffer()
-            mv[:] = base_mv[self.offset : self.offset + self.nbytes]
-        else:
-            self.ensure_allocated()
-            self._allocator.copyout(mv, self._buf)
+        self.ensure_allocated()
+        self._allocator.copyout(mv, self._buf)
         return mv
 
     def as_buffer(self) -> memoryview:

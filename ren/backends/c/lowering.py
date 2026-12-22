@@ -1,114 +1,91 @@
-from array import array
-from functools import cache
-
-from ren.backends.lowering import program, specialized
-from ren.dtype import dtypes
+from ren.backends.lowering import program, specialized, u64
+from ren.dtype import dtype_word_bits
 from ren.engine.pattern import rules
 from ren.ir import Node, Op
 from ren.polydist import SparseTernary, Ternary, UniformBounded, UniformModQ
+from ren.random import validate_chacha_blocks
 from ren.ring import RingSpec
 from ren import tables
 
 from .kernels import load_kernel
 
 
-def _source(ring: RingSpec, filename: str, names: dict[str, str]) -> str:
-    """Specialize a kernel file for the coefficient type and shape of `ring`."""
-    tag = "u32" if ring.dtype is dtypes.uint32 else "u64"
+def _source(ring: RingSpec, filename: str, **sizes: int) -> tuple[str, str]:
+    """Specialize a kernel file once per coefficient type and shape.
+
+    NTT and INTT share one source so the compiler builds one library.
+    The exporter deduplicates by source, so equal names must produce identical code.
+    """
+    tag = f"u{dtype_word_bits(ring.dtype)}"
+    shape = {"REN_N": ring.n, "REN_NUM_PRIMES": len(ring.moduli), **sizes}
+    suffix = "_".join((tag, *map(str, shape.values())))
     defines = {
-        "ren_coeff_t": ring.dtype.name,
-        "REN_N": f"{ring.n}ULL",
-        "REN_NUM_PRIMES": f"{len(ring.moduli)}ULL",
-        **{f"ren_{op}": f"ren_{op}_{tag}" for op in ("mont_mul", "mod_add", "mod_sub")},
-        **names,
+        "coeff_t": ring.dtype.name,
+        **{key: f"{value}ULL" for key, value in shape.items()},
+        **{op: f"{op}_{tag}" for op in ("mont_mul", "mod_add", "mod_sub")},
     }
-    return "\n".join([
+    source = "\n".join([
         load_kernel("modarith.h"),
+        f"#define REN_NAME(name) name##_{suffix}",
         *(f"#define {k} {v}" for k, v in defines.items()),
         load_kernel(filename),
+        "#undef REN_NAME",
         *(f"#undef {k}" for k in defines),
     ])
+    return source, suffix
 
 
 def _lower_ntt(kernel: Node, out: Node, node: Node) -> Node:
     ring = kernel.arg.ring
     rt = tables.ring(ring)
-    # ntt.c defines both transforms. Give them the same prefix so we emit the file once per ring shape.
-    prefix = kernel.arg.name.removesuffix(f"_{node.op.name.lower()}")
-    suffix = f"u{ring.dtype.itemsize * 8}_{ring.n}_{len(ring.moduli)}"
-    names = {f"ren_{op}": f"{prefix}_{op}_{suffix}" for op in ("ntt", "intt")}
-    source = _source(ring, "ntt.c", names)
-    if node.op is Op.NTT:
-        return Node.linear(program(source, names["ren_ntt"], (node.src[0], out, rt.primes, rt.mont_p_inv, rt.ntt_psis), outs=(1,)))
-    return Node.linear(program(source, names["ren_intt"], (node.src[0], out, rt.primes, rt.mont_p_inv, rt.ntt_psis_inv, rt.n_inv), outs=(1,)))
-
-
-def _u64(value: int) -> Node:
-    return Node.const(value, dtypes.uint64)
-
-
-def _validate_chacha_blocks(blocks: int) -> None:
-    if blocks > 1 << 32:
-        raise ValueError("Random operation exceeds the ChaCha20 block counter")
+    source, suffix = _source(ring, "ntt.c")
+    factors = (rt.ntt_psis,) if node.op is Op.NTT else (rt.ntt_psis_inv, rt.n_inv)
+    args = (node.src[0], out, rt.primes, rt.mont_p_inv, *factors)
+    return Node.linear(program(source, f"{node.op.name.lower()}_{suffix}", args, outs=(1,)))
 
 
 def _lower_random(kernel: Node, out: Node, node: Node) -> Node:
     ring = kernel.arg.ring
     key, stream_id = node.src
     rt = tables.ring(ring)
-    n, num_primes = ring.n, len(ring.moduli)
-    # random.c defines every sampler. Give them the same prefix so we emit the file once per ring shape.
-    prefix = kernel.arg.name.removesuffix("_random")
-    suffix = f"u{ring.dtype.itemsize * 8}_{n}_{num_primes}"
-    functions = ("ternary", "sparse_ternary", "uniform_bounded", "uniform_mod_q", "encode")
-    names = {f"ren_random_{f}": f"{prefix}_random_{f}_{suffix}" for f in functions}
-    source = "\n".join([load_kernel("random.h"), _source(ring, "random.c", names)])
+    source, suffix = _source(ring, "random.c")
+    source = load_kernel("random.h") + "\n" + source
 
     def launch(sampler: str, *args: Node) -> Node:
-        return Node.linear(program(source, names[f"ren_random_{sampler}"], (out, key, *args), outs=(0,)))
+        return Node.linear(program(source, f"random_{sampler}_{suffix}", (out, key, *args), outs=(0,)))
 
     if isinstance(node.arg, UniformModQ):
-        _validate_chacha_blocks(n * num_primes)
+        validate_chacha_blocks(ring.storage_size)
         return launch("uniform_mod_q", rt.primes, stream_id)
 
     montgomery = (rt.primes, rt.mont_p_inv, rt.mont_r2)
     match node.arg:
         case SparseTernary(h=h):
-            _validate_chacha_blocks((h + 15) // 16)
-            return launch("sparse_ternary", *montgomery, stream_id, _u64(h))
+            validate_chacha_blocks((h + 15) // 16)
+            return launch("sparse_ternary", *montgomery, stream_id, u64(h))
         case Ternary():
-            _validate_chacha_blocks(n)
+            validate_chacha_blocks(ring.n)
             return launch("ternary", *montgomery, stream_id)
         case UniformBounded(bound=bound):
             if bound >= 1 << 63:
                 raise ValueError("C uniform bound must be less than 2^63")
-            _validate_chacha_blocks(n)
-            return launch("uniform_bounded", *montgomery, stream_id, _u64(bound))
+            validate_chacha_blocks(ring.n)
+            return launch("uniform_bounded", *montgomery, stream_id, u64(bound))
         case _:
             raise NotImplementedError(f"Unsupported distribution: {node.arg}")
-
-
-@cache
-def _indices(positions: tuple[int | None, ...]) -> Node:
-    # The rescale kernel uses UINT32_MAX for destination-only primes.
-    return Node.table(dtypes.uint32, array("I", (i if i is not None else 0xFFFFFFFF for i in positions)).tobytes())
 
 
 def _lower_rescale(kernel: Node, out: Node, node: Node) -> Node:
     src, dst = kernel.arg.ring, node.arg
     rescale = tables.rescale(src, dst)
     removed_rt, dst_rt = tables.ring(rescale.removed), tables.ring(dst)
-    num_removed, num_dst = len(rescale.removed.moduli), len(dst.moduli)
-    # C exports deduplicate kernels by source, so equal names must produce identical code.
-    suffix = f"u{dst.dtype.itemsize * 8}_{dst.n}_{num_removed}_{num_dst}"
-    functions = ("rescale", "mixed_radix_mod", "garner", "mixed_radix_gt_half")
-    names = {f"ren_{f}": f"{kernel.arg.name}_{f}_{suffix}" for f in functions}
-    source = _source(dst, "rescale.c", {**names, "REN_NUM_REMOVED": f"{num_removed}ULL", "REN_NUM_DST": f"{num_dst}ULL"})
-    removed = (_indices(rescale.removed_src_indices), removed_rt.primes, removed_rt.mont_p_inv, removed_rt.crt_inverses)
-    kept = (dst_rt.primes, dst_rt.mont_p_inv, dst_rt.mont_r2, _indices(rescale.dst_src_indices))
+    source, suffix = _source(dst, "rescale.c", REN_NUM_REMOVED=len(rescale.removed.moduli))
+    removed_indices, dst_indices = rescale.index_tables
+    removed = (removed_indices, removed_rt.primes, removed_rt.mont_p_inv, removed_rt.crt_inverses)
+    kept = (dst_rt.primes, dst_rt.mont_p_inv, dst_rt.mont_r2, dst_indices)
     factors = (rescale.added_prod_dst_mont, rescale.base_change.prod_r2_scaled, rescale.inv_prod_mont)
     args = (node.src[0], out, *removed, rescale.added_prod_removed_mont, *kept, *factors)
-    return Node.linear(program(source, names["ren_rescale"], args, outs=(1,)))
+    return Node.linear(program(source, f"rescale_{suffix}", args, outs=(1,)))
 
 
 call_lowering = rules([

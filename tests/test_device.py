@@ -9,9 +9,9 @@ from unittest.mock import Mock
 
 import pytest
 
-from ren.allocator import Allocator
+from ren.allocator import Allocator, HostAllocator
 from ren.backend import Backend
-from ren.backends.python import PythonAllocator, PythonBackend
+from ren.backends.python import PythonBackend
 import ren.backends.cuda
 from ren.buffer import Buffer
 from ren.context import Context, DEV
@@ -114,7 +114,7 @@ def test_device_scope_overrides_and_restores_default():
     assert_type(backend.allocator, Allocator)
     assert backend is Device["python"]
     assert isinstance(backend, PythonBackend)
-    assert_type(backend.allocator, PythonAllocator)
+    assert_type(backend.allocator, HostAllocator)
     with Context(DEV="python"):
         assert Device.DEFAULT == "python"
         with Device.scope("CUDA:3"):

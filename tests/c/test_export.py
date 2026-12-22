@@ -132,17 +132,18 @@ def test_precomputed_polynomial(tmp_path):
 
 
 def test_link_two_exports(tmp_path):
-    x = Poly(list(range(16)), mixed_prime_ring(16), device="python")
+    x = Poly(list(range(16)), mixed_prime_ring(16, dtypes.uint32), device="python").ntt().realize()
 
     def square(x):
         return (x * x).intt()
 
-    def square_add(x):
-        return (x * x + x).intt()
+    # The public ren_mod_add_u32 must coexist with the private mod_add_u32.
+    def mod_add_u32(x):
+        return (x + x).intt()
 
-    for fn in (square, square_add):
+    for fn in (square, mod_add_u32):
         for filename, source in ren.export(fn, x).items():
             (tmp_path / filename).write_text(source)
 
-    (tmp_path / "main.c").write_text('#include "square.h"\n#include "square_add.h"\nint main(void) { return 0; }\n')
-    subprocess.run([*CC, "-std=c11", "main.c", "square.c", "square_add.c", "-o", "caller"], cwd=tmp_path, check=True)
+    (tmp_path / "main.c").write_text('#include "square.h"\n#include "mod_add_u32.h"\nint main(void) { return 0; }\n')
+    subprocess.run([*CC, "-std=c11", "-Werror=unused-function", "main.c", "square.c", "mod_add_u32.c", "-o", "caller"], cwd=tmp_path, check=True)

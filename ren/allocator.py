@@ -52,3 +52,22 @@ class Allocator[Handle]:
 
     def _offset(self, buf: Handle, size: int, offset: int) -> Handle:
         return buf
+
+
+class HostAllocator(Allocator[memoryview]):
+    """Host handles are byte views of the exact allocation or slice."""
+
+    def _alloc(self, nbytes: int, options: BufferSpec) -> memoryview:
+        return memoryview(bytearray(nbytes))
+
+    def as_buffer(self, buf: memoryview, nbytes: int) -> memoryview:
+        return buf
+
+    def _copyin(self, buf: memoryview, src: memoryview) -> None:
+        buf[:] = src
+
+    def _copyout(self, dest: memoryview, buf: memoryview) -> None:
+        dest[:] = buf
+
+    def _offset(self, buf: memoryview, size: int, offset: int) -> memoryview:
+        return buf[offset : offset + size]
