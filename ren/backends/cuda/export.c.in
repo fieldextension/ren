@@ -47,8 +47,14 @@ done:
   return status;
 }
 
+static inline int read_output(void *(*next)(void *, size_t, size_t), void *ctx, size_t slot, CUdeviceptr src, size_t bytes) {
+  void *dst = next(ctx, slot, bytes);
+  if (!dst) return -1;
+  return cuMemcpyDtoH(dst, src, bytes);
+}
+
 $signature {
-  CUresult status = cuCtxPushCurrent(s->ctx);
+  int status = cuCtxPushCurrent(s->ctx);
   if (status != CUDA_SUCCESS) return status;
 $run
 done:

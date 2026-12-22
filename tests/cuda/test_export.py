@@ -25,6 +25,14 @@ def test_export_rejects_random_draw_on_another_device():
 
 
 @pytest.mark.requires_cuda
+def test_export_constant_output():
+    def zero():
+        return Poly.zero(mixed_prime_ring(64))
+
+    ren.export(zero, target=Device.DEFAULT)
+
+
+@pytest.mark.requires_cuda
 def test_standalone_encryption_and_decryption(tmp_path):
     params = small_params()
 
@@ -51,20 +59,32 @@ def test_standalone_encryption_and_decryption(tmp_path):
 #include "decrypt.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+
+static unsigned char a[ren_encrypt_output_0_bytes];
+
+static void *next(void *dst, size_t slot, size_t bytes) {
+  if (!dst) return slot ? NULL : a;
+  // Save the first ciphertext component before reusing its buffer for the second.
+  if (slot) memcpy(a, dst, sizeof a);
+  return dst;
+}
 
 int main(int argc, char **argv) {
   ren_encrypt *enc;
   ren_decrypt *dec;
   int device = atoi(argv[1]);
   if (ren_encrypt_create(device, &enc) || ren_decrypt_create(device, &dec)) return 1;
-  unsigned char m[ren_encrypt_input_0_bytes], pk_a[ren_encrypt_input_1_bytes], pk_b[ren_encrypt_input_2_bytes];
-  unsigned char a[ren_encrypt_output_0_bytes], b[ren_encrypt_output_1_bytes], sk[ren_decrypt_input_2_bytes], out[ren_decrypt_output_0_bytes];
-  unsigned char seed[ren_encrypt_seed_bytes];
+  static unsigned char m[ren_encrypt_input_0_bytes], pk_a[ren_encrypt_input_1_bytes], pk_b[ren_encrypt_input_2_bytes];
+  unsigned char b[ren_encrypt_output_1_bytes], sk[ren_decrypt_input_2_bytes], out[ren_decrypt_output_0_bytes];
+  static unsigned char seed[ren_encrypt_seed_bytes];
+  const void *inputs[] = {m, pk_a, pk_b};
+  if (ren_encrypt_run(enc, inputs, seed, next, NULL) != -1) return 3;
   while (fread(m, sizeof m, 1, stdin)) {
     if (!fread(pk_a, sizeof pk_a, 1, stdin) || !fread(pk_b, sizeof pk_b, 1, stdin) || !fread(sk, sizeof sk, 1, stdin)) return 2;
     if (!fread(seed, sizeof seed, 1, stdin)) return 2;
-    if (ren_encrypt_run(enc, (const void*[]){m, pk_a, pk_b}, seed, (void*[]){a, b})) return 3;
-    if (ren_decrypt_run(dec, (const void*[]){a, b, sk}, (void*[]){out})) return 4;
+    if (ren_encrypt_run(enc, inputs, seed, next, b)) return 4;
+    if (ren_decrypt_run(dec, (const void*[]){a, b, sk}, next, out)) return 5;
     fwrite(a, sizeof a, 1, stdout);
     fwrite(b, sizeof b, 1, stdout);
     fwrite(out, sizeof out, 1, stdout);
