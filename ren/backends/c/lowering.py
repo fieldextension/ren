@@ -99,10 +99,11 @@ def _lower_rescale(kernel: Node, out: Node, node: Node) -> Node:
     rescale = tables.rescale(src, dst)
     removed_rt, dst_rt = tables.ring(rescale.removed), tables.ring(dst)
     num_removed, num_dst = len(rescale.removed.moduli), len(dst.moduli)
-    suffix = f"u{src.dtype.itemsize * 8}_{src.n}_{num_removed}_{num_dst}"
+    # C exports deduplicate kernels by source, so equal names must produce identical code.
+    suffix = f"u{dst.dtype.itemsize * 8}_{dst.n}_{num_removed}_{num_dst}"
     functions = ("rescale", "mixed_radix_mod", "garner", "mixed_radix_gt_half")
     names = {f"ren_{f}": f"{kernel.arg.name}_{f}_{suffix}" for f in functions}
-    source = _source(src, "rescale.c", {**names, "REN_NUM_REMOVED": f"{num_removed}ULL", "REN_NUM_DST": f"{num_dst}ULL"})
+    source = _source(dst, "rescale.c", {**names, "REN_NUM_REMOVED": f"{num_removed}ULL", "REN_NUM_DST": f"{num_dst}ULL"})
     removed = (_indices(rescale.removed_src_indices), removed_rt.primes, removed_rt.mont_p_inv, removed_rt.crt_inverses)
     kept = (dst_rt.primes, dst_rt.mont_p_inv, dst_rt.mont_r2, _indices(rescale.dst_src_indices))
     factors = (rescale.added_prod_dst_mont, rescale.base_change.prod_r2_scaled, rescale.inv_prod_mont)

@@ -96,6 +96,18 @@ def test_multiple_ring_specializations(tmp_path):
     assert run(x.tobytes() + y.tobytes()) == expected
 
 
+def test_chained_rescales(tmp_path):
+    ring = mixed_prime_ring(16)
+    moduli = ring.moduli
+    x = Poly([i * moduli[0] for i in range(ring.n)], ring[:4], device="python").realize()
+
+    def rescale(p):
+        return p.rescale(moduli[1:4]).rescale(moduli[2:5])
+
+    run = _build(tmp_path, rescale, x)
+    assert run(x.tobytes()) == rescale(x).tobytes()
+
+
 def test_view_of_temporary(tmp_path):
     ring = mixed_prime_ring(16)
     x = Poly(list(range(16)), ring).realize()
