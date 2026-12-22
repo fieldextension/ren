@@ -13,6 +13,7 @@ from ren.engine.realize import link_linear, run_linear
 from ren.ir import Op
 from ren.ir.node import Node
 from ren.poly import Poly
+from ren.polydist import SparseTernary, Ternary, UniformBounded
 
 from tests.utils import _ring, eval_scalar, mixed_prime_ring, neg_convolve_naive, rand_int_arr
 
@@ -107,3 +108,13 @@ def test_poly_product(dtype):
     a, b = rand_int_arr(size=16, bound=ring.q), rand_int_arr(size=16, bound=ring.q)
     product = Poly(a, ring, device="c") * Poly(b, ring, device="c")
     assert product.tolist() == neg_convolve_naive(a, b, n=16, q=ring.q)
+
+
+@pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
+def test_random(dtype):
+    def draw(dist):
+        return Poly.rand(dist, mixed_prime_ring(64, dtype), device="c").to_centered_list()
+
+    assert set(draw(Ternary(64))) <= {-1, 0, 1}
+    assert sorted(map(abs, draw(SparseTernary(64, 8)))) == [0] * 56 + [1] * 8
+    assert set(draw(UniformBounded(64, 5))) <= set(range(-5, 6))
