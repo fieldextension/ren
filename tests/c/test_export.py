@@ -13,6 +13,7 @@ from ren.device import Device
 from ren.dtype import dtypes
 from ren.ir import Node
 from ren.poly import Poly
+from ren.random import ChaChaRng
 from tests.ckks.params import small_params
 from tests.utils import mixed_prime_ring
 
@@ -38,7 +39,13 @@ int main(void) {{
   for (int i = 0; i < {count}; i++) slots[i] = malloc(sizes[i]);
   for (;;) {{
     {" ".join(f"if (!fread(slots[{i}], sizes[{i}], 1, stdin)) return 0;" for i in range(inputs))}
+#ifdef ren_test_seed_bytes
+    unsigned char seed[ren_test_seed_bytes];
+    if (!fread(seed, sizeof seed, 1, stdin)) return 0;
+    ren_test(slots, scratch, seed);
+#else
     ren_test(slots, scratch);
+#endif
     {" ".join(f"if (!fwrite(slots[{i}], sizes[{i}], 1, stdout)) return 1;" for i in range(inputs, count))}
   }}
 }}
@@ -49,6 +56,24 @@ int main(void) {{
         return subprocess.run(["./caller"], cwd=tmp_path, input=data, stdout=subprocess.PIPE, check=True).stdout
 
     return run
+
+
+@pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
+def test_random_draws_match_python(tmp_path, dtype):
+    ring = mixed_prime_ring(16, dtype)
+
+    def draw(rng=None):
+        return (
+            Poly.ternary(ring, rng=rng),
+            Poly.sparse_ternary(ring, h=5, rng=rng),
+            Poly.uniform_on_interval(ring, bound=1 << 40, rng=rng),
+            Poly.uniform(ring, rng=rng),
+        )
+
+    run = _build(tmp_path, draw, outputs=4)
+    seeds = (bytes(range(32)), bytes(range(1, 33)))
+    expected = b"".join(p.tobytes() for seed in seeds for p in draw(ChaChaRng("python", seed)))
+    assert run(b"".join(seeds)) == expected
 
 
 def test_decrypt(tmp_path):

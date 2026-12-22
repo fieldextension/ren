@@ -23,8 +23,9 @@ def export(fn: Callable, /, *args, target: str = "c", name: str | None = None, *
     Provide one buffer per distinct output. The header gives the sizes in bytes.
 
     For C, put the inputs first in `slots[]`, followed by the outputs. Pass
-    the scratch buffer separately. For CUDA, pass separate input and output
-    arrays of host buffers. Create a handle once and reuse it across runs.
+    the scratch buffer next, then the seed for randomized functions.
+    For CUDA, pass separate input and output arrays of host buffers.
+    Create a handle once and reuse it across runs.
 
     For randomized functions, supply a fresh secret 32-byte seed from a
     cryptographic random generator on every call. All functions start at

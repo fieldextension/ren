@@ -1,11 +1,11 @@
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
 
 from ren.dtype import DType, dtypes
 from ren.engine.pattern import pat, rules
 from ren.ir import Op
 from ren.ir.node import Node
-from ren.ir.call import get_output_slots
+from ren.ir.call import get_output_slots, program_bindings
 
 
 def _c_type(dtype: DType) -> str:
@@ -19,6 +19,8 @@ def _literal(n: Node) -> str:
     assert value is not None
     if n.dtype is dtypes.bool:
         return "true" if value else "false"
+    if n.dtype is dtypes.int32:
+        return str(value)
     if n.dtype is dtypes.uint128:
         return f"((((unsigned __int128){value >> 64}ULL) << 64) + {value & ((1 << 64) - 1)}ULL)"
     return f"{value}{'U' if n.dtype is dtypes.uint32 else 'ULL'}"
@@ -50,6 +52,12 @@ cstyle_rules = rules([
     (pat(Op.GIDX), lambda values: "idx"),
     (pat.n(_ALU_FORMATS), lambda n, values: _ALU_FORMATS[n.op].format(*(values[s] for s in n.src))),
 ])
+
+
+def c_args(call: Node, address: Callable[[Node], str]) -> Iterator[str]:
+    """Use compound literals so callers can take the address of scalar arguments."""
+    for param, arg in program_bindings(call):
+        yield f"({_c_type(param.dtype)}){{{_literal(arg)}}}" if param.is_scalar_param else address(arg)
 
 
 def c_array(name: str, values, dtype: str) -> str:
@@ -139,4 +147,4 @@ class CStyleRenderer:
         return tables, ", ".join(params), lines
 
 
-__all__ = ["CStyleRenderer", "cstyle_rules"]
+__all__ = ["CStyleRenderer", "c_args", "c_array", "cstyle_rules"]
