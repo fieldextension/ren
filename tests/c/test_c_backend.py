@@ -1,3 +1,4 @@
+from math import prod
 import shutil
 import subprocess
 from unittest.mock import patch
@@ -118,3 +119,15 @@ def test_random(dtype):
     assert set(draw(Ternary(64))) <= {-1, 0, 1}
     assert sorted(map(abs, draw(SparseTernary(64, 8)))) == [0] * 56 + [1] * 8
     assert set(draw(UniformBounded(64, 5))) <= set(range(-5, 6))
+
+
+@pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
+@pytest.mark.parametrize("select", [lambda m: m[2:4], lambda m: m[1:5]], ids=["quotient", "mixed"])
+def test_rescale(dtype, select):
+    ring = mixed_prime_ring(16, dtype)
+    moduli, target = ring.moduli[:4], select(ring.moduli)
+    removed = prod(p for p in moduli if p not in target)
+    added = prod(p for p in target if p not in moduli)
+    coeffs = [0, 1, removed // 2, removed // 2 + 1, prod(moduli) - 1, *rand_int_arr(size=11, bound=prod(moduli))]
+    rescaled = Poly(coeffs, ring[:4], device="c").rescale(target)
+    assert rescaled.tolist() == [(2 * c * added + removed) // (2 * removed) % prod(target) for c in coeffs]
