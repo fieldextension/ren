@@ -4,10 +4,9 @@ import json
 from pathlib import Path
 from string import Template
 
-from ren.dtype import dtypes
-from ren.engine.realize import compile_linear, resolve_scalar
+from ren.engine.realize import compile_linear
 from ren.ir import Node, Op
-from ren.ir.call import program_bindings
+from ren.renderer.cstyle import c_args
 
 
 def _nbytes(node: Node) -> int:
@@ -91,14 +90,9 @@ def export_cuda(name: str, linear: Node, inputs: list[Node], outputs: list[Node]
         else:
             grid, block_size = (size + (1,) * (3 - len(size)) for size in (info.global_size, info.local_size))
             dims = ", ".join(map(str, (*grid, *block_size)))
-        args = []
-        for param, operand in program_bindings(call):
-            if param.is_scalar_param:
-                suffix = "ULL" if param.dtype is dtypes.uint64 else ""
-                args.append(f"&({param.dtype.name}){{{resolve_scalar(operand)}{suffix}}}")
-            else:
-                args.append(f"&(CUdeviceptr){{{address(operand)}}}")
-        run.append(f"cuLaunchKernel({fn}, {dims}, {info.shared_mem}, NULL, (void*[]){{{', '.join(args)}}}, NULL)")
+        values = c_args(call, lambda n: f"(CUdeviceptr){{{address(n)}}}")
+        args = ", ".join(f"&{value}" for value in values)
+        run.append(f"cuLaunchKernel({fn}, {dims}, {info.shared_mem}, NULL, (void*[]){{{args}}}, NULL)")
     for i, out in enumerate(outputs):
         run.append(f"cuMemcpyDtoH(outputs[{i}], {address(out)}, {_nbytes(out)})")
 
