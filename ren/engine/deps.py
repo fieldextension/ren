@@ -1,10 +1,9 @@
-"""Byte-range dependencies between CUDA calls."""
+"""Byte-range dependencies between scheduled calls."""
 
 import bisect
-from collections import defaultdict
 from collections.abc import Iterator, Sequence
+from functools import cache
 
-from ren.buffer import Buffer
 from ren.ir import Node
 from ren.ir.call import buffer_bindings, get_output_slots
 
@@ -88,31 +87,44 @@ class _IntervalPartition:
                 i += 1
 
 
-def compute_deps(calls: Sequence[Node], buffers: dict[Node, Buffer]) -> list[list[int]]:
+def compute_deps(calls: Sequence[Node]) -> list[list[int]]:
     """Return the earlier calls each call depends on, in execution order.
 
-    Track reads and writes by byte range within each base buffer. A write waits
-    for overlapping reads and writes. A read waits for overlapping writes.
+    Views of writable storage must share a base node. A write waits for all
+    overlapping reads and writes. A read waits for overlapping writes.
     """
+
+    @cache
+    def byte_range(src: Node) -> tuple[Node, int, int]:
+        base, start = src.buffer_view
+        return base, start, start + src.base.size * src.base.dtype.itemsize
+
     # A read can only conflict with a write to the same base, possibly through a different view.
-    written_bases = {buffers[call.inputs[slot]].base for call in calls for slot in get_output_slots(call.body)}
-    ranges = {src: (buf.base, buf.offset, buf.offset + buf.nbytes) for src, buf in buffers.items() if buf.base in written_bases}
-    writers: dict[Buffer, _IntervalPartition] = defaultdict(_IntervalPartition)
-    readers: dict[Buffer, _IntervalPartition] = defaultdict(_IntervalPartition)
+    written_bases = {byte_range(call.inputs[slot])[0] for call in calls for slot in get_output_slots(call.body)}
+    state = {base: (_IntervalPartition(), _IntervalPartition()) for base in written_bases}
     deps: list[list[int]] = []
     for idx, call in enumerate(calls):
-        accesses = {slot: ranges[src] for slot, src in buffer_bindings(call) if src in ranges}
         outs = get_output_slots(call.body)
-        written = (accesses[slot] for slot in outs)
-        cur_deps = {dep for base, start, end in accesses.values() for dep in writers[base].overlapping(start, end)}
-        cur_deps.update(dep for base, start, end in written for dep in readers[base].overlapping(start, end))
+        accesses = []
+        waits: set[int] = set()
+        for slot, src in buffer_bindings(call):
+            base, start, end = byte_range(src)
+            if (pair := state.get(base)) is None:
+                continue
+            writers, readers = pair
+            is_write = slot in outs
+            waits.update(writers.overlapping(start, end))
+            if is_write:
+                waits.update(readers.overlapping(start, end))
+            accesses.append((writers, readers, start, end, is_write))
 
-        for slot, (base, start, end) in accesses.items():
-            if slot in outs:
-                writers[base].assign(start, end, idx)
-                readers[base].clear(start, end)
+        # Read all dependencies first so an in-place call never waits on itself.
+        for writers, readers, start, end, is_write in accesses:
+            if is_write:
+                writers.assign(start, end, idx)
+                readers.clear(start, end)
             else:
-                readers[base].add(start, end, idx)
-        deps.append(sorted(cur_deps))
+                readers.add(start, end, idx)
+        deps.append(sorted(waits))
 
     return deps

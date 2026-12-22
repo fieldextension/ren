@@ -1,7 +1,7 @@
 from collections.abc import Callable, Generator, Hashable
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import InitVar, dataclass, field
+from dataclasses import dataclass
 from typing import Any, Concatenate, Never, Self, overload
 from types import MethodType
 
@@ -12,7 +12,7 @@ from ren.backend import GraphRunner
 from ren.buffer import Buffer
 from ren.device import Device
 from ren.dtype import DType
-from ren.engine.realize import bind_alloc, bind_extern, capturing, compile_linear, link_linear, make_graph, run_linear
+from ren.engine.realize import bind_alloc, bind_extern, capturing, compile_linear, compile_replay, link_linear, run_linear
 from ren.engine.schedule import schedule
 from ren.ir import Node, Op
 from ren.ir.call import get_output_slots
@@ -199,17 +199,11 @@ class CapturedPlan:
     """Parameterized replay plan for one argument and context specialization."""
 
     linear: Node
-    bindings: InitVar[list[Buffer]]
+    runner: GraphRunner | None
     output_plan: _OutputPlan
-    fixed_writes: set[Buffer] = field(init=False)
+    fixed_writes: set[Buffer]
     frozen_scalars: tuple = ()
     owner: object | None = None  # Keeps resources referenced by the specialization key alive.
-    runner: GraphRunner | None = field(init=False)
-
-    def __post_init__(self, bindings: list[Buffer]) -> None:
-        """Track fixed storage written on replay and build the single-device runner when available."""
-        self.fixed_writes = {base.buffer.base for base in _bound_outputs(self.linear)}
-        self.runner = make_graph(self.linear, bindings)
 
     def run(self, bindings: list[Buffer]) -> None:
         if self.runner is not None:
@@ -220,11 +214,11 @@ class CapturedPlan:
     def replay(self, bindings: list[Buffer]) -> Any:
         """Resolve replay inputs and re-run this captured plan."""
         with trace("jit.replay"):
+            # Preserve inputs that share storage with a fixed write, such as a previous static output.
             if self.fixed_writes:
-                for input_idx, input_buf in enumerate(bindings):
-                    if input_buf.base not in self.fixed_writes:
-                        continue
-                    bindings[input_idx] = Buffer(input_buf.device, input_buf.nbytes, input_buf.options).copy_from(input_buf)
+                for i, buf in enumerate(bindings):
+                    if buf.base in self.fixed_writes:
+                        bindings[i] = Buffer(buf.device, buf.nbytes, buf.options).copy_from(buf)
 
             bindings.extend(self.output_plan.acquire())
             self.run(bindings)
@@ -371,8 +365,10 @@ class jit[**P, R]:
             linear, ret, params = self.capture(capture_args, capture_kwargs, len(input_bufs))
             output_plan = _OutputPlan((), lambda _: ret) if self.static_output else _OutputPlan.capture(ret, params)
             bindings = input_bufs + [n.buffer for n in params]
-            linear = link_linear(compile_linear(linear))
-            plan = CapturedPlan(linear, bindings, output_plan, scalars, owner)
+            # Track fixed writes before linking turns private arenas into buffers.
+            fixed_writes = {base.buffer.base for base in _bound_outputs(linear)}
+            linear, runner = compile_replay(linear, bindings)
+            plan = CapturedPlan(linear, runner, output_plan, fixed_writes, scalars, owner)
             plan.run(bindings)
             self._plans[plan_key] = plan
             return ret

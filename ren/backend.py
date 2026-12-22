@@ -32,7 +32,7 @@ class Renderer(Hashable, Protocol):
 class GraphRunner(Protocol):
     """A backend graph that can be replayed with new buffer bindings."""
 
-    def __init__(self, linear: Node, bindings: list[Buffer]): ...
+    def __init__(self, linear: Node, bindings: list[Buffer], deps: list[list[int]]): ...
 
     def __call__(self, bindings: list[Buffer]) -> None:
         """Execute the captured graph."""

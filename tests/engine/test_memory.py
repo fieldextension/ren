@@ -4,6 +4,7 @@ import ren
 
 from ren.dtype import dtypes
 from ren.device import Device
+from ren.engine.deps import compute_deps
 from ren.engine.memory import plan_memory
 from ren.engine.pattern import pat, rules
 from ren.ir.node import KernelInfo, Node, ParamArg
@@ -149,39 +150,42 @@ def test_memory_planner_leaves_bound_storage():
     assert planned.inputs[1].buffer.base is not planned.inputs[1].buffer
 
 
-def test_memory_planner_gives_copy_storage_its_own_arena():
-    source = Node.new_buffer("python", 16, dtypes.uint8)
-    copied, temporary = (Node.alloc("python", 16, dtypes.uint8) for _ in range(2))
-    copy = Node(Op.CALL, src=(source.copy_to_device("python"), copied, source))
-    use = Node(Op.CALL, src=(Node(Op.SINK), temporary, copied))
+def test_memory_planner_reuses_storage_after_host_readback():
+    host = Node.new_buffer("python", 4096, dtypes.uint8)
+    first, second = (Node.alloc("cuda:0", 4096, dtypes.uint8) for _ in range(2))
+    copy = first.copy_to_device("python").call(host, first)
+    linear = Node.linear(Node.sink().call(first), copy, Node.sink().call(second))
 
-    (planned_use, planned_copy) = plan(Node(Op.LINEAR, src=(use, copy))).src
-
-    target = planned_copy.inputs[0]
-    assert target is planned_use.inputs[1]
-    copy_arena, compute_arena = target.buffer.base, planned_use.inputs[0].buffer.base
-    assert copy_arena is not target.buffer and compute_arena is not planned_use.inputs[0].buffer
-    assert copy_arena is not compute_arena
+    write, readback, reuse = plan_memory(linear).src
+    assert write.inputs[0].buffer_view == readback.inputs[1].buffer_view == reuse.inputs[0].buffer_view
 
 
-def test_memory_planner_delays_reuse_of_copy_storage():
-    """Calls 0 and 1 use the first range, so it stays reserved through call 3."""
-    source = Node.new_buffer("python", 16, dtypes.uint8)
-    first, second, third = (Node.alloc("python", 16, dtypes.uint8) for _ in range(3))
-    output = Node.alloc("python", 16, dtypes.uint8)
-    copy = source.copy_to_device("python")
+def test_upload_waits_for_reader_only_when_reusing_storage():
+    """The second upload can overlap the first kernel. The third reuses its input and must wait."""
+    source = Node.new_buffer("python", 1024, dtypes.uint32)
+    first, second, third, output = (Node.alloc("cuda:0", source.size, source.dtype) for _ in range(4))
+    upload = Node.param(1, source).copy_to_device("cuda:0")
+    idx = Node.gidx(first.size)
+    store = Node.param(0, output).index(idx).store(Node.param(1, first).index(idx).load())
+    kernel = Node.sink(store).replace(arg=KernelInfo("cuda:0"))
     calls = (
-        copy.call(first, source),
-        Node(Op.SINK).call(output, first),
-        copy.call(second, source),
-        Node(Op.SINK).call(output, second),
-        copy.call(third, source),
+        upload.call(first, source),
+        kernel.call(output, first),
+        upload.call(second, source),
+        kernel.call(output, second),
+        upload.call(third, source),
     )
-    first_copy, _, second_copy, _, third_copy = plan(Node(Op.LINEAR, src=calls)).src
-    a, b, c = (call.inputs[0].buffer for call in (first_copy, second_copy, third_copy))
-    assert a.base is b.base is c.base
-    assert a.offset + a.nbytes <= b.offset or b.offset + b.nbytes <= a.offset
-    assert c.offset == a.offset
+    planned = plan_memory(Node.linear(*calls), calls[::2])
+    first_copy, use, second_copy, _, third_copy = planned.src
+    a, b, c = (call.inputs[0] for call in (first_copy, second_copy, third_copy))
+    assert use.inputs[1] is a
+    assert a.storage_base is b.storage_base is c.storage_base
+    assert a.storage_base is not use.inputs[0].storage_base
+    assert abs(a.buffer_view[1] - b.buffer_view[1]) >= source.buffer.nbytes
+    assert c.buffer_view == a.buffer_view
+
+    assert compute_deps(calls) == [[], [0], [], [1, 2], []]
+    assert compute_deps(planned.src) == [[], [0], [], [1, 2], [0, 1]]
 
 
 def test_mixed_dtype_temporaries_share_symbolic_bytes_across_links():
