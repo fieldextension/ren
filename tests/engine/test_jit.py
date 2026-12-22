@@ -1009,8 +1009,9 @@ def test_jit_replay_does_not_mutate_or_retain_inputs_after_exception(monkeypatch
     monkeypatch.setattr(importlib.import_module("ren.engine.realize"), "run_call", lambda call, bindings: fail(call_buffers(call, bindings)))
     plan = jit_module.CapturedPlan(
         linear=Node(Op.LINEAR, src=(Node(Op.CALL, src=(body, output_node, param)),)),
-        bindings=[bound_input],
+        runner=None,
         output_plan=jit_module._OutputPlan(specs=(), build=lambda _: None),
+        fixed_writes={output},
     )
 
     with pytest.raises(RuntimeError, match="boom"):
@@ -1040,8 +1041,9 @@ def test_jit_replay_builds_fresh_output_after_execution():
 
     plan = jit_module.CapturedPlan(
         linear=compile_linear(Node(Op.LINEAR, src=(body.call(param),))),
-        bindings=[output],
+        runner=None,
         output_plan=jit_module._OutputPlan(specs=((output.device, output.nbytes, output.options),), build=build),
+        fixed_writes=set(),
     )
 
     assert plan.replay([]) == [7] * ring.storage_size
@@ -1208,19 +1210,16 @@ def test_jit_replay_reads_captured_intermediate_as_input(static_output: bool):
 
 @pytest.mark.parametrize("feedback", ["direct", "view"])
 def test_jit_reused_output_preserves_feedback_input(feedback):
-    ring = large_prime_ring(64)
+    ring = large_prime_ring(64)[:3]
+    input_ring = ring[1:] if feedback == "view" else ring
 
     @ren.jit(static_output=True)
     def step(x: Poly) -> tuple[Poly, Poly]:
-        y = (x + x).realize()
-        return y, y + x
+        y = (x + x).lift_to_ring(ring).realize()
+        return y, y.to_quotient_ring(input_ring) + x
 
-    y, z = step(Poly([1] * ring.n, ring))
-    source = y
-    if feedback == "view":
-        source = Poly._from_buffer(y.node.base.buffer.view(ring.nbytes, 0), ring, Domain.COEFF)
-
-    out_y, out_z = step(source)
+    y, z = step(Poly([1] * ring.n, input_ring))
+    out_y, out_z = step(y.to_quotient_ring(input_ring))
     assert out_y is y and out_z is z
     assert y.tolist() == [4] * ring.n
     assert z.tolist() == [6] * ring.n

@@ -10,7 +10,6 @@ from ren.ir import Node, Op
 from ren.ir.call import buffer_bindings, program_bindings
 
 from . import api as cuda
-from .deps import compute_deps
 
 if TYPE_CHECKING:
     from .backend import CUDABackend
@@ -57,7 +56,7 @@ class _CopyNodeState:
 class CUDAGraphRunner:
     """Replay a CUDA graph with updated kernel and copy arguments."""
 
-    def __init__(self, linear: Node, bindings: list[Buffer]):
+    def __init__(self, linear: Node, bindings: list[Buffer], deps: list[list[int]]):
         self.calls = linear.src
         device = self.calls[0].device
         assert Device.is_cuda(device)
@@ -73,7 +72,7 @@ class CUDAGraphRunner:
         self._closed: bool = False
 
         try:
-            self._build_graph(bindings)
+            self._build_graph(bindings, deps)
         except Exception:
             self.close()
             raise
@@ -148,10 +147,9 @@ class CUDAGraphRunner:
             state.params.dstDevice = addresses[slot] + offset
         cuda.graph_exec_memcpy_node_set_params(self._graph_exec, state.node, state.params, ctx=state.memcpy_ctx)
 
-    def _build_graph(self, bindings: list[Buffer]) -> None:
+    def _build_graph(self, bindings: list[Buffer], deps: list[list[int]]) -> None:
         inputs = dict.fromkeys(src for call in self.calls for _, src in buffer_bindings(call))
         buffers = {src: resolve_buffer(src, bindings).ensure_allocated() for src in inputs}
-        deps = compute_deps(self.calls, buffers)
         # Allocating peer buffers can change the current context.
         cuda.ctx_set_current(self.backend.context)
         src_copies: dict[CUDABackend, list[Any]] = {}

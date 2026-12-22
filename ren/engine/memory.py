@@ -1,4 +1,5 @@
 from collections import defaultdict
+from collections.abc import Collection
 
 from ren.dtype import dtypes
 from ren.ir import Op
@@ -8,10 +9,11 @@ from ren.context import DEBUG
 
 
 # Ren's memory planner adapts code from tinygrad.
-def plan_memory(linear: Node) -> Node:
+def plan_memory(linear: Node, parallel_copies: Collection[Node] = ()) -> Node:
     """Replace temporary allocations with typed views into arena ALLOCs.
 
-    Existing buffers and PARAMs keep their bindings.
+    Existing buffers and PARAMs keep their bindings. Only copies that can
+    overlap compute get a separate arena and delayed reuse.
     """
     assert linear.op is Op.LINEAR
     first_use: dict[Node, int] = {}
@@ -20,7 +22,7 @@ def plan_memory(linear: Node) -> Node:
 
     for ki, call in enumerate(linear.src):
         allocs = [base for source in call.inputs if (base := source.storage_base).op is Op.ALLOC]
-        if call.body.op is Op.COPY:
+        if call in parallel_copies:
             copy_allocs.update(allocs)
         for alloc in allocs:
             if alloc not in first_use:

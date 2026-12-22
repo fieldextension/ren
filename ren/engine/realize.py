@@ -8,6 +8,7 @@ from ren.buffer import Buffer
 from ren.context import DEBUG, GRAPH
 from ren.device import Device
 from ren.engine.codegen import lower_calls, to_program
+from ren.engine.deps import compute_deps
 from ren.engine.memory import plan_memory
 from ren.ir import Op, spec
 from ren.ir.call import buffer_bindings, program_bindings
@@ -131,8 +132,7 @@ def link_linear(linear: Node, bindings: Sequence[Node] = ()) -> Node:
     return Node.linear(*calls)
 
 
-def make_graph(linear: Node, bindings: list[Buffer]) -> GraphRunner | None:
-    """Build a replay graph for a linked schedule when its backend supports one."""
+def _graph_for(linear: Node) -> type[GraphRunner] | None:
     if not GRAPH or not linear.src:
         return None
     devices = {call.device for call in linear.src}
@@ -140,8 +140,22 @@ def make_graph(linear: Node, bindings: list[Buffer]) -> GraphRunner | None:
         if DEBUG >= 1:
             print(f"graph runner: rejected, multi-device {devices}")
         return None
-    graph = Device[devices.pop()].graph
-    return graph(linear, bindings) if graph is not None else None
+    return Device[devices.pop()].graph
+
+
+def compile_replay(linear: Node, bindings: list[Buffer]) -> tuple[Node, GraphRunner | None]:
+    """Choose how to replay the lowered calls before assigning storage."""
+    linear = lower_calls(linear)
+    graph = _graph_for(linear)
+    parallel_copies = {call for call in linear.src if call.body.op is Op.COPY} if graph else ()
+    linear = compile_programs(plan_memory(linear, parallel_copies))
+    if graph is None:
+        return link_linear(linear), None
+
+    # Arena reuse can introduce dependencies between otherwise independent calls.
+    deps = compute_deps(linear.src)
+    linked = link_linear(linear)
+    return linked, graph(linked, bindings, deps)
 
 
 def run_call(call: Node, bindings: Sequence[Buffer] = ()) -> None:

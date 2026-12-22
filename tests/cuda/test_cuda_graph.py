@@ -17,7 +17,7 @@ from ren.backends.cuda.graph import CUDAGraphRunner
 from ren.buffer import Buffer
 from ren.context import Context
 from ren.dtype import dtypes
-from ren.engine.realize import compile_programs
+from ren.engine.realize import compile_replay
 from ren.ir import Op
 from ren.ir.node import KernelInfo, Node, ParamArg, ProgramInfo
 from ren.poly import Poly
@@ -145,7 +145,9 @@ def test_graph_peer_and_host_copies_with_unallocated_peer_source():
         Node.param(1, src).copy_to_device(dst.device).call(Node.from_buffer(dst, dtypes.uint8), src)
         for dst, src in zip(outputs, (peer, host_param), strict=True)
     )
-    runner = CUDAGraphRunner(Node.linear(*calls), [host])
+    with Context(GRAPH=1):
+        _, runner = compile_replay(Node.linear(*calls), [host])
+    assert isinstance(runner, CUDAGraphRunner)
     try:
         peer.buffer.copyin(memoryview(b"peer"))
         host.copyin(memoryview(b"host"))
@@ -188,7 +190,9 @@ def test_cross_device_copies_release_source_before_destination_compute(dynamic):
 
     # Delay the second copy, then keep computing after both copies have finished.
     calls = (copy(left, a), compute(right, left, left, 100000000), copy(right, b), compute(output, left, right, 1000000000))
-    runner = CUDAGraphRunner(compile_programs(Node.linear(*calls)), [inputs[0]])
+    with Context(GRAPH=1):
+        _, runner = compile_replay(Node.linear(*calls), [inputs[0]])
+    assert isinstance(runner, CUDAGraphRunner)
     try:
         for iteration in range(3):
             src = inputs[iteration % 2] if dynamic else inputs[0]
@@ -469,7 +473,9 @@ def test_graph_rebinds_copy_views(source_device, cuda_device):
         Node(Op.CALL, src=(Node.param(1, src).copy_to_device(cuda_device.device), destination.view(4, offset), src))
         for offset, src in ((0, left), (4, left), (8, right))
     )
-    runner = CUDAGraphRunner(Node.linear(*calls), [Buffer(source_device, 16), Buffer(cuda_device.device, 12)])
+    with Context(GRAPH=1):
+        _, runner = compile_replay(Node.linear(*calls), [Buffer(source_device, 16), Buffer(cuda_device.device, 12)])
+    assert isinstance(runner, CUDAGraphRunner)
     outputs = []
     try:
         for seed, offset in ((0, 1), (100, 5)):

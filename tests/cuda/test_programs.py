@@ -108,7 +108,7 @@ def test_to_ring_generates_one_thread_per_coefficient(target, mode, cuda_rendere
     (call,) = _lower(body)
     sink, source, _ = call.body.src
     assert call.inputs == kernel_params(body.toposort())
-    assert set(call.body.arg.outs) == {0} and call.body.arg.threads == N
+    assert call.body.arg.outs == (0,) and call.body.arg.threads == N
     assert len(sink.src) == len(target.moduli)
     assert all(n.op not in (Op.TO_RING, Op.TO_RNS, Op.FROM_RNS) for n in sink.toposort())
     assert f"if (idx >= {N}ULL) return;" in source.arg

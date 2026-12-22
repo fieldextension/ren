@@ -55,7 +55,7 @@ def test_bconv_exact_boundary_and_replay(dtype, mode, device):
     body, bindings = exported.export()
     linear = Poly.compile(body)
     (call,) = linear.src
-    assert set(call.body.arg.outs) == {0} and call.body.arg.threads == src.n
+    assert call.body.arg.outs == (0,) and call.body.arg.threads == src.n
     Poly.run(linear, bindings)
     assert exported.tobytes() == expected
 
