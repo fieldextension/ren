@@ -1,3 +1,6 @@
+from array import array
+from functools import cache
+
 from ren.backends.lowering import program, specialized
 from ren.dtype import dtypes
 from ren.engine.pattern import rules
@@ -85,7 +88,30 @@ def _lower_random(kernel: Node, out: Node, node: Node) -> Node:
             raise NotImplementedError(f"Unsupported distribution: {node.arg}")
 
 
+@cache
+def _indices(positions: tuple[int | None, ...]) -> Node:
+    # The rescale kernel uses UINT32_MAX for destination-only primes.
+    return Node.table(dtypes.uint32, array("I", (i if i is not None else 0xFFFFFFFF for i in positions)).tobytes())
+
+
+def _lower_rescale(kernel: Node, out: Node, node: Node) -> Node:
+    src, dst = kernel.arg.ring, node.arg
+    rescale = tables.rescale(src, dst)
+    removed_rt, dst_rt = tables.ring(rescale.removed), tables.ring(dst)
+    num_removed, num_dst = len(rescale.removed.moduli), len(dst.moduli)
+    suffix = f"u{src.dtype.itemsize * 8}_{src.n}_{num_removed}_{num_dst}"
+    functions = ("rescale", "mixed_radix_mod", "garner", "mixed_radix_gt_half")
+    names = {f"ren_{f}": f"{kernel.arg.name}_{f}_{suffix}" for f in functions}
+    source = _source(src, "rescale.c", {**names, "REN_NUM_REMOVED": f"{num_removed}ULL", "REN_NUM_DST": f"{num_dst}ULL"})
+    removed = (_indices(rescale.removed_src_indices), removed_rt.primes, removed_rt.mont_p_inv, removed_rt.crt_inverses)
+    kept = (dst_rt.primes, dst_rt.mont_p_inv, dst_rt.mont_r2, _indices(rescale.dst_src_indices))
+    factors = (rescale.added_prod_dst_mont, rescale.base_change.prod_r2_scaled, rescale.inv_prod_mont)
+    args = (node.src[0], out, *removed, rescale.added_prod_removed_mont, *kept, *factors)
+    return Node.linear(program(source, names["ren_rescale"], args, outs=(1,)))
+
+
 call_lowering = rules([
     (specialized({Op.NTT, Op.INTT}), _lower_ntt),
+    (specialized(Op.RESCALE), _lower_rescale),
     (specialized(Op.RANDOM), _lower_random),
 ])
