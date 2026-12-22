@@ -1,130 +1,62 @@
 """Byte-range dependencies between scheduled calls."""
 
-import bisect
-from collections.abc import Iterator, Sequence
-from functools import cache
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 
 from ren.ir import Node
 from ren.ir.call import buffer_bindings, get_output_slots
 
 
-class _IntervalPartition:
-    """Disjoint byte-intervals over a single buffer base, kept sorted by start.
+@dataclass(slots=True)
+class _Interval:
+    writer: int | None = None
+    readers: list[int] = field(default_factory=list)
 
-    Each interval carries a list of unit indices (the writer, or the readers
-    since the last write). Overlap queries, region clears, and inserts touch
-    only the intervals that actually overlap the accessed range (located by
-    bisection) instead of rescanning every interval recorded for the base.
-    """
 
-    __slots__ = ("starts", "ends", "ids")
+def _intervals(accesses: list[list[tuple[Node, bool]]]) -> dict[Node, list[_Interval]]:
+    """Split writable buffers at view boundaries so overlapping views share intervals."""
+    written = {src for row in accesses for src, write in row if write}
+    views: dict[Node, list[tuple[Node, int, int]]] = {src.buffer_view[0]: [] for src in written}
+    for src in {src for row in accesses for src, _ in row}:
+        base, start = src.buffer_view
+        if base in views:
+            views[base].append((src, start, start + src.base.size * src.base.dtype.itemsize))
 
-    def __init__(self) -> None:
-        self.starts: list[int] = []
-        self.ends: list[int] = []
-        self.ids: list[list[int]] = []
-
-    def _split_at(self, x: int) -> None:
-        """Ensure an interval boundary exists at offset ``x`` (splitting if inside one)."""
-        i = bisect.bisect_right(self.starts, x) - 1
-        if i >= 0 and self.starts[i] < x < self.ends[i]:
-            end = self.ends[i]
-            self.ends[i] = x
-            self.starts.insert(i + 1, x)
-            self.ends.insert(i + 1, end)
-            self.ids.insert(i + 1, list(self.ids[i]))
-
-    def overlapping(self, start: int, end: int) -> Iterator[int]:
-        """Yield call indices from intervals overlapping ``[start, end)``."""
-        # Disjoint + sorted by start => ends ascending; the first interval with
-        # end > start is the leftmost that can overlap.
-        i = bisect.bisect_right(self.ends, start)
-        while i < len(self.starts) and self.starts[i] < end:
-            yield from self.ids[i]
-            i += 1
-
-    def clear(self, start: int, end: int) -> None:
-        """Drop the ``[start, end)`` region, trimming intervals that straddle it."""
-        self._split_at(start)
-        self._split_at(end)
-        lo = bisect.bisect_left(self.starts, start)
-        hi = bisect.bisect_left(self.starts, end)
-        if hi > lo:
-            del self.starts[lo:hi]
-            del self.ends[lo:hi]
-            del self.ids[lo:hi]
-
-    def assign(self, start: int, end: int, idx: int) -> None:
-        """Make ``idx`` the sole owner of ``[start, end)`` (write hazard update)."""
-        self.clear(start, end)
-        i = bisect.bisect_left(self.starts, start)
-        self.starts.insert(i, start)
-        self.ends.insert(i, end)
-        self.ids.insert(i, [idx])
-
-    def add(self, start: int, end: int, idx: int) -> None:
-        """Record ``idx`` as reading every offset in ``[start, end)``, filling gaps."""
-        self._split_at(start)
-        self._split_at(end)
-        i = bisect.bisect_left(self.starts, start)
-        cur = start
-        while cur < end:
-            if i < len(self.starts) and self.starts[i] < end:
-                seg_start = self.starts[i]
-                if seg_start > cur:
-                    self.starts.insert(i, cur)
-                    self.ends.insert(i, seg_start)
-                    self.ids.insert(i, [idx])
-                    i += 1
-                self.ids[i].append(idx)
-                cur = self.ends[i]
-                i += 1
-            else:
-                self.starts.insert(i, cur)
-                self.ends.insert(i, end)
-                self.ids.insert(i, [idx])
-                cur = end
-                i += 1
+    spans: dict[Node, list[_Interval]] = {}
+    for group in views.values():
+        bounds = sorted({x for _, start, end in group for x in (start, end)})
+        index = {x: i for i, x in enumerate(bounds)}
+        intervals = [_Interval() for _ in range(len(bounds) - 1)]
+        for src, start, end in group:
+            spans[src] = intervals[index[start] : index[end]]
+    return spans
 
 
 def compute_deps(calls: Sequence[Node]) -> list[list[int]]:
     """Return the earlier calls each call depends on, in execution order.
 
-    Views of writable storage must share a base node. A write waits for all
-    overlapping reads and writes. A read waits for overlapping writes.
+    Views of writable storage must share a base node. A read waits for the last
+    writer of each interval. A write also waits for all readers since that write.
     """
-
-    @cache
-    def byte_range(src: Node) -> tuple[Node, int, int]:
-        base, start = src.buffer_view
-        return base, start, start + src.base.size * src.base.dtype.itemsize
-
-    # A read can only conflict with a write to the same base, possibly through a different view.
-    written_bases = {byte_range(call.inputs[slot])[0] for call in calls for slot in get_output_slots(call.body)}
-    state = {base: (_IntervalPartition(), _IntervalPartition()) for base in written_bases}
-    deps: list[list[int]] = []
-    for idx, call in enumerate(calls):
+    accesses = []
+    for call in calls:
         outs = get_output_slots(call.body)
-        accesses = []
+        accesses.append([(src, slot in outs) for slot, src in buffer_bindings(call)])
+
+    spans = _intervals(accesses)
+    deps = []
+    for idx, row in enumerate(accesses):
         waits: set[int] = set()
-        for slot, src in buffer_bindings(call):
-            base, start, end = byte_range(src)
-            if (pair := state.get(base)) is None:
-                continue
-            writers, readers = pair
-            is_write = slot in outs
-            waits.update(writers.overlapping(start, end))
-            if is_write:
-                waits.update(readers.overlapping(start, end))
-            accesses.append((writers, readers, start, end, is_write))
-
-        # Read all dependencies first so an in-place call never waits on itself.
-        for writers, readers, start, end, is_write in accesses:
-            if is_write:
-                writers.assign(start, end, idx)
-                readers.clear(start, end)
-            else:
-                readers.add(start, end, idx)
+        for src, write in row:
+            for interval in spans.get(src, ()):
+                if interval.writer is not None:
+                    waits.add(interval.writer)
+                if write:
+                    waits.update(interval.readers)
+                    interval.writer = idx
+                    interval.readers.clear()
+                else:
+                    interval.readers.append(idx)
+        waits.discard(idx)  # An in-place call can touch the same interval twice.
         deps.append(sorted(waits))
-
     return deps
