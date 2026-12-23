@@ -10,7 +10,7 @@ from ren.engine.pattern import pat, rules
 from ren.ir.node import KernelInfo, Node, ParamArg
 from ren.ring import Domain
 from ren.engine.schedule import schedule
-from ren.engine.realize import call_buffers, link_linear, run_linear
+from ren.engine.realize import call_buffers, link_linear, run_linear, schedule_queues
 from ren.ir import AxisType, Op
 from ren.poly import Poly, realize
 from tests.utils import large_prime_ring
@@ -86,7 +86,7 @@ def test_jit_plans_scratch_introduced_by_call_lowering(monkeypatch):
     for values in ([1, 2, 3, 4], [4, 3, 2, 1]):
         result = step(Poly(values, ring, device="python"))
         assert result.tolist() == values
-    transform, copy = next(iter(step._plans.values())).linear.src
+    transform, copy = next(iter(step._plans.values())).linear.calls
     assert copy.body.op is Op.COPY and transform.inputs[0] is copy.inputs[1]
     assert copy.inputs[1].storage_base.op is Op.BUFFER
 
@@ -160,14 +160,29 @@ def test_memory_planner_reuses_storage_after_host_readback():
     assert write.inputs[0].buffer_view == readback.inputs[1].buffer_view == reuse.inputs[0].buffer_view
 
 
+def _copy_kernel(out: Node, src: Node) -> Node:
+    idx = Node.range(src.size, 0, AxisType.WEAK)
+    store = Node.param(0, out).index(idx).store(Node.param(1, src).index(idx).load())
+    return Node.sink(store.end(idx)).replace(arg=KernelInfo(out.device))
+
+
+def test_peer_copy_reuses_source_storage():
+    first, second = (Node.alloc("cuda:0", 4096, dtypes.uint8) for _ in range(2))
+    dst = Node.alloc("cuda:1", first.size, first.dtype)
+    kernel = _copy_kernel(first, first)
+    copy = Node.param(1, first).copy_to_device("cuda:1")
+    calls = Node.linear(kernel.call(first, Node.param(0, first)), copy.call(dst, first), kernel.call(second, Node.param(1, second)))
+
+    before, transfer, after = plan_memory(schedule_queues(calls, lambda call: call.device)).calls
+    assert before.inputs[0].buffer_view == transfer.inputs[1].buffer_view == after.inputs[0].buffer_view
+
+
 def test_upload_waits_for_reader_only_when_reusing_storage():
     """The second upload can overlap the first kernel. The third reuses its input and must wait."""
     source = Node.new_buffer("python", 1024, dtypes.uint32)
     first, second, third, output = (Node.alloc("cuda:0", source.size, source.dtype) for _ in range(4))
     upload = Node.param(1, source).copy_to_device("cuda:0")
-    idx = Node.range(first.size, 0, AxisType.WEAK)
-    store = Node.param(0, output).index(idx).store(Node.param(1, first).index(idx).load())
-    kernel = Node.sink(store.end(idx)).replace(arg=KernelInfo("cuda:0"))
+    kernel = _copy_kernel(output, first)
     calls = (
         upload.call(first, source),
         kernel.call(output, first),
@@ -175,7 +190,7 @@ def test_upload_waits_for_reader_only_when_reusing_storage():
         kernel.call(output, second),
         upload.call(third, source),
     )
-    planned = plan_memory(Node.linear(*calls), calls[::2])
+    (planned,) = plan_memory(schedule_queues(Node.linear(*calls), lambda call: call.device)).src
     first_copy, use, second_copy, _, third_copy = planned.src
     a, b, c = (call.inputs[0] for call in (first_copy, second_copy, third_copy))
     assert use.inputs[1] is a
@@ -184,8 +199,11 @@ def test_upload_waits_for_reader_only_when_reusing_storage():
     assert abs(a.buffer_view[1] - b.buffer_view[1]) >= source.buffer.nbytes
     assert c.buffer_view == a.buffer_view
 
-    assert compute_deps(calls) == [[], [0], [], [1, 2], []]
-    assert compute_deps(planned.src) == [[], [0], [], [1, 2], [0, 1]]
+    assert compute_deps(calls).src[-1] is calls[-1]
+    first_step, reader, second_step, next_reader, third_step = compute_deps(planned.src).src
+    assert second_step is second_copy
+    assert next_reader is planned.src[3].after(reader, second_step)
+    assert third_step is third_copy.after(first_step, reader)
 
 
 def test_mixed_dtype_temporaries_share_symbolic_bytes_across_links():

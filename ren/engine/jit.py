@@ -10,9 +10,10 @@ from ren.tree import replace
 from ren.allocator import BufferSpec
 from ren.backend import GraphRunner
 from ren.buffer import Buffer
+from ren.context import GRAPH
 from ren.device import Device
 from ren.dtype import DType
-from ren.engine.realize import bind_alloc, bind_extern, capturing, compile_linear, compile_replay, link_linear, run_linear
+from ren.engine.realize import bind_alloc, bind_extern, capturing, compile_linear, link_linear, link_queues, run_linear
 from ren.engine.schedule import schedule
 from ren.ir import Node, Op
 from ren.ir.call import get_output_slots
@@ -86,6 +87,10 @@ def _capture_inputs(args: tuple, kwargs: dict, polys: list[Poly], specs: tuple[A
         if isinstance(spec, RealizedArgSpec)
     }
     return replace((args, kwargs), lambda p: replacements.get(id(p), p), leaf=Poly)
+
+
+def _graph_queue(call: Node) -> str | None:
+    return call.device if Device[call.device].graph is not None else None
 
 
 def _bound_outputs(linear: Node) -> Generator[Node]:
@@ -199,17 +204,14 @@ class CapturedPlan:
     """Parameterized replay plan for one argument and context specialization."""
 
     linear: Node
-    runner: GraphRunner | None
+    runners: dict[Node, GraphRunner]
     output_plan: _OutputPlan
     fixed_writes: set[Buffer]
     frozen_scalars: tuple = ()
     owner: object | None = None  # Keeps resources referenced by the specialization key alive.
 
     def run(self, bindings: list[Buffer]) -> None:
-        if self.runner is not None:
-            self.runner(bindings)
-        else:
-            run_linear(self.linear, bindings)
+        run_linear(self.linear, bindings, self.runners)
 
     def replay(self, bindings: list[Buffer]) -> Any:
         """Resolve replay inputs and re-run this captured plan."""
@@ -225,9 +227,9 @@ class CapturedPlan:
             return self.output_plan.build(bindings)
 
     def close(self) -> None:
-        if self.runner is not None:
-            self.runner.close()
-            self.runner = None
+        for runner in self.runners.values():
+            runner.close()
+        self.runners.clear()
 
 
 class jit[**P, R]:
@@ -367,8 +369,9 @@ class jit[**P, R]:
             bindings = input_bufs + [n.buffer for n in params]
             # Track fixed writes before linking turns private arenas into buffers.
             fixed_writes = {base.buffer.base for base in _bound_outputs(linear)}
-            linear, runner = compile_replay(linear, bindings)
-            plan = CapturedPlan(linear, runner, output_plan, fixed_writes, scalars, owner)
+            linear = compile_linear(linear, _graph_queue if GRAPH else None)
+            linear, runners = link_queues(linear, bindings)
+            plan = CapturedPlan(linear, runners, output_plan, fixed_writes, scalars, owner)
             plan.run(bindings)
             self._plans[plan_key] = plan
             return ret

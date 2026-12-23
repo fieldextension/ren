@@ -17,7 +17,7 @@ from ren.backends.cuda.graph import CUDAGraphRunner
 from ren.buffer import Buffer
 from ren.context import Context
 from ren.dtype import dtypes
-from ren.engine.realize import compile_replay
+from ren.engine.realize import compile_linear, link_queues
 from ren.ir import AxisType, Op
 from ren.ir.node import KernelInfo, Node, ParamArg, ProgramInfo
 from ren.poly import Poly
@@ -135,6 +135,13 @@ def test_jit_collection_preserves_active_cuda_context():
         cuda_api.event_destroy(event)
 
 
+def _build_graph(calls, bindings):
+    linear = compile_linear(Node.linear(*calls), lambda call: call.device)
+    _, runners = link_queues(linear, bindings)
+    (runner,) = runners.values()
+    return runner
+
+
 @pytest.mark.requires_multi_gpu
 def test_graph_peer_and_host_copies_with_unallocated_peer_source():
     peer = Node.from_buffer(Buffer("cuda:0", 4, BufferSpec(nolru=True)), dtypes.uint8)
@@ -145,8 +152,7 @@ def test_graph_peer_and_host_copies_with_unallocated_peer_source():
         Node.param(1, src).copy_to_device(dst.device).call(Node.from_buffer(dst, dtypes.uint8), src)
         for dst, src in zip(outputs, (peer, host_param), strict=True)
     )
-    with Context(GRAPH=1):
-        _, runner = compile_replay(Node.linear(*calls), [host])
+    runner = _build_graph(calls, [host])
     assert isinstance(runner, CUDAGraphRunner)
     try:
         peer.buffer.copyin(memoryview(b"peer"))
@@ -190,8 +196,7 @@ def test_cross_device_copies_release_source_before_destination_compute(dynamic):
 
     # Delay the second copy, then keep computing after both copies have finished.
     calls = (copy(left, a), compute(right, left, left, 100000000), copy(right, b), compute(output, left, right, 1000000000))
-    with Context(GRAPH=1):
-        _, runner = compile_replay(Node.linear(*calls), [inputs[0]])
+    runner = _build_graph(calls, [inputs[0]])
     assert isinstance(runner, CUDAGraphRunner)
     try:
         for iteration in range(3):
@@ -326,8 +331,8 @@ def test_jit_copy_then_compute(monkeypatch: pytest.MonkeyPatch, graph: int, sour
     with Context(GRAPH=graph):
         copy_and_add(Poly([0] * ring.n, ring, device=source_device))
 
-    runner = next(iter(copy_and_add._plans.values())).runner
-    assert isinstance(runner, CUDAGraphRunner) if graph else runner is None
+    runners = next(iter(copy_and_add._plans.values())).runners
+    assert len(runners) == graph
 
     inputs = [Poly([value] * ring.n, ring, device=source_device).realize() for value in (2, 5, 9)]
     record = Mock(wraps=cuda_api.event_record)
@@ -345,7 +350,7 @@ def test_jit_copy_then_compute(monkeypatch: pytest.MonkeyPatch, graph: int, sour
 @pytest.mark.requires_cuda
 @pytest.mark.parametrize("graph", [1, 0], ids=["graph", "sequential"])
 def test_jit_static_host_copy_and_kernel(graph):
-    ring = _ring(64, [60])
+    ring = _ring(512, [60])
     source = Poly([3] * ring.n, ring, device="python").realize()
     one = Poly.const(1, ring, device="cuda:0")
 
@@ -356,8 +361,11 @@ def test_jit_static_host_copy_and_kernel(graph):
     with Context(GRAPH=graph):
         copy_and_add(one)
     gc.collect()
+    # A new allocation of the same size must not reuse the graph's upload buffer.
+    other = Buffer("cuda:0", ring.nbytes).copyin(memoryview(bytes(ring.nbytes)))
     for _ in range(3):
         assert copy_and_add(one).tolist() == [4] + [3] * (ring.n - 1)
+    assert not any(other.as_buffer())
     copy_and_add.clear_jit()
 
 
@@ -384,7 +392,27 @@ def test_mixed_copy_compute_replays_fresh_inputs(graph, source_device):
                 retained = result
 
     plan = next(iter(add_one._plans.values()))
-    assert {call.body.op for call in plan.linear.src} == {Op.COPY, Op.PROGRAM}
+    assert {call.body.op for call in plan.linear.calls} == {Op.COPY, Op.PROGRAM}
+
+
+@pytest.mark.requires_cuda
+@pytest.mark.parametrize("device, launches", [("python", 2), pytest.param("cuda:1", 3, marks=pytest.mark.requires_multi_gpu)])
+def test_jit_graphs_across_devices(monkeypatch, device, launches):
+    ring = _ring(64, [60])
+
+    @ren.jit
+    def roundtrip(x):
+        y = (x + 1).to(device)
+        return (y + 2).to("cuda:0") + 3
+
+    launch = Mock(wraps=cuda_api.graph_launch)
+    monkeypatch.setattr(cuda_api, "graph_launch", launch)
+    with Context(GRAPH=1):
+        for value in (4, 9):
+            launch.reset_mock()
+            result = roundtrip(Poly([value] * ring.n, ring, device="cuda:0"))
+            assert result.tolist() == [value + 6] + [value] * (ring.n - 1)
+            assert launch.call_count == launches
 
 
 @pytest.mark.requires_cuda
@@ -394,7 +422,7 @@ def test_graph_rebinds_output_across_ntt_phases():
     inputs = [list(range(ring.n)), list(reversed(range(ring.n)))]
     with Context(GRAPH=1):
         outputs = [ntt(Poly(values, ring, device="cuda:0")) for values in inputs]
-    runner = next(iter(ntt._plans.values())).runner
+    (runner,) = next(iter(ntt._plans.values())).runners.values()
     assert isinstance(runner, CUDAGraphRunner)
     assert [out.tolist() for out in outputs] == inputs
 
@@ -440,7 +468,8 @@ def test_graph_runner_resolves_shared_bindings_once_per_replay(monkeypatch: pyte
         outputs = [jitted(Poly([1] * ring.n, ring))]
 
     plan = next(iter(jitted._plans.values()))
-    assert isinstance(plan.runner, CUDAGraphRunner)
+    (runner,) = plan.runners.values()
+    assert isinstance(runner, CUDAGraphRunner)
 
     resolved = []
     resolve = cuda_graph.resolve_buffer
@@ -473,8 +502,7 @@ def test_graph_rebinds_copy_views(source_device, cuda_device):
         Node(Op.CALL, src=(Node.param(1, src).copy_to_device(cuda_device.device), destination.view(4, offset), src))
         for offset, src in ((0, left), (4, left), (8, right))
     )
-    with Context(GRAPH=1):
-        _, runner = compile_replay(Node.linear(*calls), [Buffer(source_device, 16), Buffer(cuda_device.device, 12)])
+    runner = _build_graph(calls, [Buffer(source_device, 16), Buffer(cuda_device.device, 12)])
     assert isinstance(runner, CUDAGraphRunner)
     outputs = []
     try:

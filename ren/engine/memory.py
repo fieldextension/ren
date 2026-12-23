@@ -1,5 +1,4 @@
 from collections import defaultdict
-from collections.abc import Collection
 
 from ren.dtype import dtypes
 from ren.ir import Op
@@ -9,25 +8,29 @@ from ren.context import DEBUG
 
 
 # Ren's memory planner adapts code from tinygrad.
-def plan_memory(linear: Node, parallel_copies: Collection[Node] = ()) -> Node:
+def plan_memory(linear: Node) -> Node:
     """Replace temporary allocations with typed views into arena ALLOCs.
 
-    Existing buffers and PARAMs keep their bindings. Only copies that can
-    overlap compute get a separate arena and delayed reuse.
+    Existing buffers and PARAMs keep their bindings. Queued copies get a
+    separate arena on the executing device so they can overlap compute.
     """
     assert linear.op is Op.LINEAR
     first_use: dict[Node, int] = {}
     last_use: dict[Node, int] = {}
     copy_allocs: set[Node] = set()
+    for step in linear.src:
+        if step.op is not Op.LINEAR:
+            continue
+        for call in step.src:
+            if call.body.op is Op.COPY:
+                # A peer source can reuse scratch on its own device.
+                copy_allocs.update(src.storage_base for src in call.inputs if src.device == call.device)
 
-    for ki, call in enumerate(linear.src):
-        allocs = [base for source in call.inputs if (base := source.storage_base).op is Op.ALLOC]
-        if call in parallel_copies:
-            copy_allocs.update(allocs)
-        for alloc in allocs:
-            if alloc not in first_use:
-                first_use[alloc] = ki
-            last_use[alloc] = ki
+    for ki, call in enumerate(linear.calls):
+        for src in call.inputs:
+            if (alloc := src.storage_base).op is Op.ALLOC:
+                first_use.setdefault(alloc, ki)
+                last_use[alloc] = ki
 
     if not first_use:
         return linear

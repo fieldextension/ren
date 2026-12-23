@@ -20,7 +20,9 @@ def test_compute_deps_tracks_every_output():
         _call(Op.SINK, [a, a, y]),
     ]
 
-    assert compute_deps(calls) == [[], [0], [0, 1]]
+    first, second, third = compute_deps(calls).src
+    assert second is calls[1].after(first)
+    assert third is calls[2].after(first, second)
 
 
 def test_compute_deps_ignores_disjoint_views_of_same_arena():
@@ -29,12 +31,8 @@ def test_compute_deps_ignores_disjoint_views_of_same_arena():
     right = arena.view(64, 128)
     src = _buf(64)
 
-    deps = compute_deps([
-        _call(Op.COPY, [left, src]),
-        _call(Op.SINK, [right, src]),
-    ])
-
-    assert deps == [[], []]
+    calls = (_call(Op.COPY, [left, src]), _call(Op.SINK, [right, src]))
+    assert compute_deps(calls).src == calls
 
 
 def test_compute_deps_tracks_overlapping_views_of_same_arena():
@@ -43,12 +41,8 @@ def test_compute_deps_tracks_overlapping_views_of_same_arena():
     read = arena.view(96, 64)
     src = _buf(96)
 
-    deps = compute_deps([
-        _call(Op.COPY, [written, src]),
-        _call(Op.SINK, [read, src]),
-    ])
-
-    assert deps == [[], [0]]
+    copy, kernel = _call(Op.COPY, [written, src]), _call(Op.SINK, [read, src])
+    assert compute_deps((copy, kernel)).src == (copy, kernel.after(copy))
 
 
 def test_compute_deps_keeps_unoverwritten_read_ranges():
@@ -58,13 +52,9 @@ def test_compute_deps_keeps_unoverwritten_read_ranges():
     right = arena.view(64, 64)
     src = _buf(128)
 
-    deps = compute_deps([
-        _call(Op.SINK, [_buf(128), full]),
-        _call(Op.COPY, [left, src]),
-        _call(Op.COPY, [right, src]),
-    ])
-
-    assert deps == [[], [0], [0]]
+    read = _call(Op.SINK, [_buf(128), full])
+    a, b = _call(Op.COPY, [left, src]), _call(Op.COPY, [right, src])
+    assert compute_deps((read, a, b)).src == (read, a.after(read), b.after(read))
 
 
 def test_nested_views_use_byte_offsets():
@@ -75,4 +65,5 @@ def test_nested_views_use_byte_offsets():
         _call(Op.COPY, [_buf(8), words.view(8, 0, dtypes.uint8)]),
         _call(Op.COPY, [_buf(8), words.view(8, 2, dtypes.uint8)]),
     ]
-    assert compute_deps(calls) == [[], [], [0]]
+    a, b, c = calls
+    assert compute_deps(calls).src == (a, b, c.after(a))

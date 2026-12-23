@@ -102,7 +102,7 @@ def test_jit_view_output_computes_producer_once(prune: bool):
     linear = schedule_for((x * y).intt().node)
     intt = next(call for call in linear.src if call_op(call) is Op.INTT)
     bodies = [call.body for call in compile_linear(Node(Op.LINEAR, src=(intt,))).src]
-    assert [call.body for call in plan.linear.src if call.body in bodies] == bodies
+    assert [call.body for call in plan.linear.calls if call.body in bodies] == bodies
 
 
 @pytest.mark.parametrize("record", [dataclass, lambda cls: cls], ids=["dataclass", "annotated-class"])
@@ -928,7 +928,8 @@ def test_jit_capture_replans_intermediate_buffers():
     assert chained_views(x).tolist() == x.rotate(16).tolist()
 
     (plan,) = chained_views._plans.values()
-    scratch = [call.inputs[i] for call in plan.linear.src for i in get_output_slots(call.body) if call.inputs[i].storage_base.op is Op.BUFFER]
+    writes = (call.inputs[i] for call in plan.linear.calls for i in get_output_slots(call.body))
+    scratch = [arg for arg in writes if arg.storage_base.op is not Op.PARAM]
     assert scratch and all(arg.op is Op.BUFFER_VIEW and arg.storage_base.dtype is dtypes.uint8 for arg in scratch)
 
 
@@ -1009,7 +1010,7 @@ def test_jit_replay_does_not_mutate_or_retain_inputs_after_exception(monkeypatch
     monkeypatch.setattr(importlib.import_module("ren.engine.realize"), "run_call", lambda call, bindings: fail(call_buffers(call, bindings)))
     plan = jit_module.CapturedPlan(
         linear=Node(Op.LINEAR, src=(Node(Op.CALL, src=(body, output_node, param)),)),
-        runner=None,
+        runners={},
         output_plan=jit_module._OutputPlan(specs=(), build=lambda _: None),
         fixed_writes={output},
     )
@@ -1042,7 +1043,7 @@ def test_jit_replay_builds_fresh_output_after_execution():
 
     plan = jit_module.CapturedPlan(
         linear=compile_linear(Node(Op.LINEAR, src=(body.call(param),))),
-        runner=None,
+        runners={},
         output_plan=jit_module._OutputPlan(specs=((output.device, output.nbytes, output.options),), build=build),
         fixed_writes=set(),
     )
@@ -1073,7 +1074,7 @@ def test_jit_prune_livein_data_preserved():
     assert y2.tolist() == [16, 27, 38, 49]
 
     plan = next(iter(f._plans.values()))
-    assert all(source.op in {Op.BUFFER, Op.BUFFER_VIEW, Op.PARAM} for call in plan.linear.src for source in call.src[1:])
+    assert all(source.op in {Op.BUFFER, Op.BUFFER_VIEW, Op.PARAM} for call in plan.linear.calls for source in call.src[1:])
 
 
 def test_jit_prune_retains_latest_livein_write():
@@ -1129,7 +1130,7 @@ def test_jit_replay_preserves_buffer_view_base_invariant():
     expected1 = transform(x1).tolist()
     y1 = f(x1)
     assert y1.tolist() == expected1
-    assert all(call.src[0].op is not Op.BUFFER_VIEW for call in next(iter(f._plans.values())).linear.src)
+    assert all(call.src[0].op is not Op.BUFFER_VIEW for call in next(iter(f._plans.values())).linear.calls)
 
     x2 = Poly([2] * ring3.n, ring3)
     expected2 = transform(x2).tolist()
@@ -1246,7 +1247,7 @@ def test_jit_prune_removes_input_independent_branch():
     y1 = with_prune(x1)
     without_prune(x1)
     assert y1.tolist() == y0.tolist()
-    assert len(next(iter(with_prune._plans.values())).linear.src) < len(next(iter(without_prune._plans.values())).linear.src)
+    assert len(list(next(iter(with_prune._plans.values())).linear.calls)) < len(list(next(iter(without_prune._plans.values())).linear.calls))
 
     x2 = Poly([5, 6, 7, 8], ring)
     y0_2 = reference(x2)

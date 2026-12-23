@@ -32,8 +32,8 @@ def _intervals(accesses: list[list[tuple[Node, bool]]]) -> dict[Node, list[_Inte
     return spans
 
 
-def compute_deps(calls: Sequence[Node]) -> list[list[int]]:
-    """Return the earlier calls each call depends on, in execution order.
+def compute_deps(calls: Sequence[Node]) -> Node:
+    """Order a batch with AFTER edges for overlapping reads and writes.
 
     Views of writable storage must share a base node. A read waits for the last
     writer of each interval. A write also waits for all readers since that write.
@@ -44,7 +44,7 @@ def compute_deps(calls: Sequence[Node]) -> list[list[int]]:
         accesses.append([(src, slot in outs) for slot, src in buffer_bindings(call)])
 
     spans = _intervals(accesses)
-    deps = []
+    steps: list[Node] = []
     for idx, row in enumerate(accesses):
         waits: set[int] = set()
         for src, write in row:
@@ -58,5 +58,5 @@ def compute_deps(calls: Sequence[Node]) -> list[list[int]]:
                 else:
                     interval.readers.append(idx)
         waits.discard(idx)  # An in-place call can touch the same interval twice.
-        deps.append(sorted(waits))
-    return deps
+        steps.append(calls[idx].after(*(steps[i] for i in sorted(waits))))
+    return Node.linear(*steps)

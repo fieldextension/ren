@@ -1,17 +1,17 @@
 from collections import deque
 from collections.abc import Callable, Sequence
 from functools import cache
+from itertools import groupby
 from typing import Any, Protocol
 
 from ren.backend import GraphRunner
 from ren.buffer import Buffer
-from ren.context import DEBUG, GRAPH
 from ren.device import Device
 from ren.engine.codegen import lower_calls, to_program
 from ren.engine.deps import compute_deps
 from ren.engine.memory import plan_memory
 from ren.ir import Op, spec
-from ren.ir.call import buffer_bindings, program_bindings
+from ren.ir.call import buffer_bindings, get_output_slots, program_bindings
 from ren.ir.node import Node
 from ren.prof import trace
 
@@ -61,27 +61,49 @@ class _Capture(Protocol):
 capturing: list[_Capture] = []
 
 
-def prepare_linear(linear: Node) -> Node:
-    """Lower scheduled calls and plan temporary storage without binding externals."""
-    assert linear.op is Op.LINEAR
-    return plan_memory(lower_calls(linear))
+def schedule_queues(linear: Node, queue_for: Callable[[Node], str | None]) -> Node:
+    """Group consecutive calls on one queue. Host calls stay between submissions."""
+    host_writes = set()
+
+    def queue(call: Node) -> str | None:
+        if (device := queue_for(call)) is None:
+            host_writes.update(call.inputs[i].storage_base for i in get_output_slots(call.body))
+        # A graph stages fixed uploads when it is built, before the host runs.
+        elif call.body.op is Op.COPY and call.inputs[1].storage_base in host_writes:
+            return None
+        return device
+
+    steps = []
+    for device, calls in groupby(linear.src, queue):
+        if device is None:
+            steps.extend(calls)
+        else:
+            steps.append(Node.linear(*calls))
+    return Node.linear(*steps)
 
 
-def compile_linear(linear: Node) -> Node:
-    return compile_programs(prepare_linear(linear))
+def prepare_linear(linear: Node, queue_for: Callable[[Node], str | None] | None = None) -> Node:
+    """Group lowered calls before deciding which copies can share storage."""
+    linear = lower_calls(linear)
+    if queue_for is not None:
+        linear = schedule_queues(linear, queue_for)
+    return plan_memory(linear)
 
 
-def _compile_call(call: Node) -> Node:
-    if call.body.op is Op.COPY:
-        return call
-    return to_program(call.body, Device.renderer_for(call.device)).call(*call.inputs)
-
-
-def compile_programs(linear: Node) -> Node:
-    """Build programs for lowered calls after storage has been planned."""
+def compile_linear(linear: Node, queue_for: Callable[[Node], str | None] | None = None) -> Node:
+    linear = prepare_linear(linear, queue_for)
     with trace("compile_programs"):
-        spec.validate(linear.src, spec.scheduled_call)
-        return linear.replace(src=tuple(_compile_call(call) for call in linear.src))
+        spec.validate(linear.calls, spec.scheduled_call)
+        return linear.replace(src=tuple(_compile_step(step) for step in linear.src))
+
+
+def _compile_step(step: Node) -> Node:
+    if step.op is Op.LINEAR:
+        # Arena reuse can introduce dependencies between otherwise independent calls.
+        return compute_deps(tuple(_compile_step(call) for call in step.src))
+    if step.body.op is Op.COPY:
+        return step
+    return to_program(step.body, Device.renderer_for(step.device)).call(*step.inputs)
 
 
 def bind_alloc(alloc: Node) -> Node:
@@ -110,7 +132,7 @@ def _bind_table(table: Node, device: str) -> Node:
     return Node.from_buffer(buf, table.dtype)
 
 
-def link_linear(linear: Node, bindings: Sequence[Node] = ()) -> Node:
+def _operand_linker(bindings: Sequence[Node]) -> Callable[[Node, str], Node]:
     """Bind externals and arenas once per link, and tables on each consuming device."""
     allocate = cache(bind_alloc)
 
@@ -125,37 +147,36 @@ def link_linear(linear: Node, bindings: Sequence[Node] = ()) -> Node:
 
         return src.map(bind)
 
-    calls = []
-    for call in linear.src:
-        device = call.device
-        calls.append(call.body.call(*(operand(src, device) for src in call.inputs)))
-    return Node.linear(*calls)
+    return operand
 
 
-def _graph_for(linear: Node) -> type[GraphRunner] | None:
-    if not GRAPH or not linear.src:
-        return None
-    devices = {call.device for call in linear.src}
-    if len(devices) != 1:
-        if DEBUG >= 1:
-            print(f"graph runner: rejected, multi-device {devices}")
-        return None
-    return Device[devices.pop()].graph
+def _link_call(call: Node, operand: Callable[[Node, str], Node]) -> Node:
+    device = call.device
+    return call.body.call(*(operand(src, device) for src in call.inputs))
 
 
-def compile_replay(linear: Node, bindings: list[Buffer]) -> tuple[Node, GraphRunner | None]:
-    """Choose how to replay the lowered calls before assigning storage."""
-    linear = lower_calls(linear)
-    graph = _graph_for(linear)
-    parallel_copies = {call for call in linear.src if call.body.op is Op.COPY} if graph else ()
-    linear = compile_programs(plan_memory(linear, parallel_copies))
-    if graph is None:
-        return link_linear(linear), None
+def link_linear(linear: Node, bindings: Sequence[Node] = ()) -> Node:
+    """Link a flat sequence of calls for sequential execution."""
+    operand = _operand_linker(bindings)
+    return Node.linear(*(_link_call(call, operand) for call in linear.src))
 
-    # Arena reuse can introduce dependencies between otherwise independent calls.
-    deps = compute_deps(linear.src)
-    linked = link_linear(linear)
-    return linked, graph(linked, bindings, deps)
+
+def link_queues(linear: Node, bindings: Sequence[Buffer]) -> tuple[Node, dict[Node, GraphRunner]]:
+    """Link each batch's buffers without rebuilding its dependency graph."""
+    operand = _operand_linker(())
+    steps, runners = [], {}
+    for step in linear.src:
+        if step.op is Op.CALL:
+            step = _link_call(step, operand)
+        elif step not in runners:
+            device = step.src[0].device
+            graph = Device[device].graph
+            assert graph is not None
+            inputs = dict.fromkeys(src for call in step.calls for _, src in buffer_bindings(call))
+            buffers = {src: resolve_buffer(operand(src, device), bindings).ensure_allocated() for src in inputs}
+            runners[step] = graph(step, buffers)
+        steps.append(step)
+    return Node.linear(*steps), runners
 
 
 def run_call(call: Node, bindings: Sequence[Buffer] = ()) -> None:
@@ -169,11 +190,14 @@ def run_call(call: Node, bindings: Sequence[Buffer] = ()) -> None:
         kernel(call_args(call, lambda src: resolve_buffer(src, bindings)))
 
 
-def run_linear(linear: Node, bindings: Sequence[Buffer] = ()) -> None:
+def run_linear(linear: Node, bindings: Sequence[Buffer] = (), runners: dict[Node, GraphRunner] | None = None) -> None:
     """Run calls in order, releasing eager-only buffers after their last use."""
     calls = deque(linear.src)
     del linear
     for idx in range(len(calls)):
         call = calls.popleft()
+        if runners and (runner := runners.get(call)) is not None:
+            runner(bindings)
+            continue
         with trace(f"run_call[{idx}]", device=call.device):
             run_call(call, bindings)

@@ -1,4 +1,5 @@
 import ctypes
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -7,7 +8,7 @@ from ren.context import DEBUG
 from ren.device import Device
 from ren.engine.realize import call_args, resolve_buffer
 from ren.ir import Node, Op
-from ren.ir.call import buffer_bindings, program_bindings
+from ren.ir.call import program_bindings
 
 from . import api as cuda
 
@@ -56,9 +57,10 @@ class _CopyNodeState:
 class CUDAGraphRunner:
     """Replay a CUDA graph with updated kernel and copy arguments."""
 
-    def __init__(self, linear: Node, bindings: list[Buffer], deps: list[list[int]]):
-        self.calls = linear.src
-        device = self.calls[0].device
+    def __init__(self, linear: Node, buffers: dict[Node, Buffer]):
+        # Keep graph storage alive without retaining the first replay's inputs and outputs.
+        self._fixed = {buf.base for src, buf in buffers.items() if src.storage_base.op is not Op.PARAM}
+        device = linear.src[0].device
         assert Device.is_cuda(device)
         self.backend = Device[device]
         self._kernel_nodes: list[_KernelNodeState] = []
@@ -72,7 +74,7 @@ class CUDAGraphRunner:
         self._closed: bool = False
 
         try:
-            self._build_graph(bindings, deps)
+            self._build_graph(linear, buffers)
         except Exception:
             self.close()
             raise
@@ -134,7 +136,7 @@ class CUDAGraphRunner:
         if changed:
             cuda.graph_exec_kernel_node_set_params(self._graph_exec, state.node, state.params)
 
-    def _update_copy_node(self, state: _CopyNodeState, bindings: list[Buffer], addresses: dict[int, int]) -> None:
+    def _update_copy_node(self, state: _CopyNodeState, bindings: Sequence[Buffer], addresses: dict[int, int]) -> None:
         if state.src is not None:
             slot, offset = state.src
             if state.staging is not None:
@@ -147,23 +149,22 @@ class CUDAGraphRunner:
             state.params.dstDevice = addresses[slot] + offset
         cuda.graph_exec_memcpy_node_set_params(self._graph_exec, state.node, state.params, ctx=state.memcpy_ctx)
 
-    def _build_graph(self, bindings: list[Buffer], deps: list[list[int]]) -> None:
-        inputs = dict.fromkeys(src for call in self.calls for _, src in buffer_bindings(call))
-        buffers = {src: resolve_buffer(src, bindings).ensure_allocated() for src in inputs}
+    def _build_graph(self, linear: Node, buffers: dict[Node, Buffer]) -> None:
         # Allocating peer buffers can change the current context.
         cuda.ctx_set_current(self.backend.context)
         src_copies: dict[CUDABackend, list[Any]] = {}
         self._graph = cuda.graph_create()
-        unit_nodes: list[Any] = []
+        nodes: dict[Node, Any] = {}
 
-        for idx, call in enumerate(self.calls):
-            dep_nodes = [unit_nodes[d] for d in deps[idx]]
+        for step in linear.src:
+            call = step.base
+            dep_nodes = [nodes[dep] for dep in step.src[1:]] if step.op is Op.AFTER else []
             if call.body.op is Op.COPY:
                 dst, src = call.inputs
                 node = self._add_copy_node(dep_nodes, src_copies, call, buffers[dst], buffers[src])
             else:
                 node = self._add_kernel_node(dep_nodes, call, buffers)
-            unit_nodes.append(node)
+            nodes[step] = node
 
         # Allow source reuse as soon as all its copies finish.
         for src_dev, copy_nodes in src_copies.items():
@@ -174,9 +175,9 @@ class CUDAGraphRunner:
         if any(s.staging is not None and s.src is not None for s in self._copy_nodes):
             self._staging_event = cuda.event_create()
         if DEBUG >= 1:
-            print(f"graph runner: instantiated {len(self.calls)} calls ({sum(c.body.op is Op.COPY for c in self.calls)} copies)")
+            print(f"graph runner: instantiated {len(linear.src)} calls ({sum(c.body.op is Op.COPY for c in linear.calls)} copies)")
 
-    def __call__(self, bindings: list[Buffer]) -> None:
+    def __call__(self, bindings: Sequence[Buffer]) -> None:
         cuda.ctx_set_current(self.backend.context)
         if self._staging_event is not None:
             cuda.event_synchronize(self._staging_event)
