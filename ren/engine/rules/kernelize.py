@@ -1,13 +1,14 @@
 from ren.context import DEBUG
 from ren.engine.pattern import Gate, RuleSet, pat, rewrite, rules
-from ren.ir import AxisType, GroupOp, Op
+from ren.ir import GroupOp, Op
 from ren.ir.call import store_target
 from ren.ir.node import KernelInfo, Node
 from ren.dtype import dtypes
 
 from .indexing import indexify, is_conversion_store_value
 from .lowering import lower_ops, strip_ring
-from .ring_lowering import analyze_ring_lowering, lower_ring
+from .ring_lowering import lower_ring
+from .simplify import simple
 
 
 _storage_ops = GroupOp.Defines | {Op.BUFFER_VIEW}
@@ -80,7 +81,6 @@ def _split_store(store: Node) -> Node | None:
         conv_src = stored.src[0] if is_conversion_store_value(value) and stored.src else None
         ring = conv_src.ring if conv_src is not None and conv_src.ring is not None else value.ring
         domain = conv_src.domain if conv_src is not None else value.domain
-        assert ring is not None
         info = KernelInfo(device=store.device, ring=ring, domain=domain, name=f"ren_kernel_{stored.op.name.lower()}")
         lowered = Node(Op.SINK, dtypes.void, src=(lowered,), arg=info)
 
@@ -94,15 +94,13 @@ def prepare_kernel(body: Node) -> Node | None:
     """Lower ring operations and index a kernel's buffer accesses before dot fusion."""
     if body.op is Op.LINEAR:
         return body  # Nested function calls already have scheduled kernels.
-    if body.op is not Op.SINK or not isinstance(body.arg, KernelInfo) or body.arg.ring is None:
+    if body.op is not Op.SINK or not isinstance(body.arg, KernelInfo):
         return None
     if DEBUG:
         for n in body.toposort():
             assert n.op not in GroupOp.Lowered, f"{n.op} should not exist after lower_ops"
-    # Analyze polynomial bounds before expanding constants and indexing views.
-    idx = Node.range(body.arg.ring.storage_size, 0, AxisType.WEAK)
-    analysis = analyze_ring_lowering(body)
-    body = rewrite(body, lower_ring(analysis, idx), bottom_up=True, name="lower_ring")
-    body = rewrite(body, indexify(idx), name="indexify")
-    # Quotient views need the ring to compute their offsets in indexify.
-    return rewrite(body, strip_ring, name="strip_ring")
+    if body.arg.ring is not None:
+        body = rewrite(body, lower_ring(body), bottom_up=True, name="lower_ring")
+    body = rewrite(body, indexify, bottom_up=True, name="indexify")
+    # Fold nested view offsets from the inside out after propagating indices.
+    return rewrite(body, strip_ring + simple, name="strip_ring")

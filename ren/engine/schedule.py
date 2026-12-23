@@ -9,7 +9,7 @@ from ren.ir.node import Node
 from ren.ring import Domain, RingSpec
 
 
-_kernelize_rules = rules.bufferize_to_store + rules.buffer_views + rules.copy + rules.algebraic + rules.ring + rules.domain.simplify + rules.kernelize
+_kernelize_rules = rules.bufferize_to_store + rules.buffer_views + simplify_graph + rules.domain.simplify + rules.kernelize
 
 
 @lru_cache(maxsize=256)

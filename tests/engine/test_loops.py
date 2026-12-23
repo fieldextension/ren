@@ -8,7 +8,9 @@ from ren.backends.python import PythonRenderer
 from ren.buffer import Buffer
 from ren.device import Device
 from ren.dtype import dtypes
+from ren.engine import compile_linear, link_linear, run_linear
 from ren.engine.codegen import linearize, lower_kernel, to_program
+from ren.engine.schedule import export, schedule
 from ren.ir import AxisType, Node, Op
 from ren.ir.call import get_output_slots
 from ren.ir.node import KernelInfo, ParamArg
@@ -50,6 +52,21 @@ def test_single_work_item_without_a_global_index(device):
     kernel = _sink(device, out.index(zero).store(src.index(zero).load() + 1))
     assert to_program(kernel, Device.renderer_for(device)).arg.threads == 1
     np.testing.assert_array_equal(_run(kernel, device, [1, 1], dtypes.uint64, np.array([41])), [42])
+
+
+@pytest.mark.parametrize("size", [1, 4])
+def test_store_snapshots_counters_before_update(device, size):
+    counter, first = (Node.new_buffer(device, size, dtypes.uint64) for _ in range(2))
+    initial = np.arange(size, dtype=np.uint64)
+    counter.buffer.copyin(memoryview(initial).cast("B"))
+    snapshot = first.after(first.store(counter))
+    update = counter.store(snapshot + 3)
+    body, bindings = export(Node.sink(snapshot.after(update)))
+    linear = link_linear(compile_linear(schedule(body)), bindings)
+    for start in (0, 3, 6):
+        run_linear(linear)
+        np.testing.assert_array_equal(first.as_typed_buffer(), initial + start)
+        np.testing.assert_array_equal(counter.as_typed_buffer(), initial + start + 3)
 
 
 def _triangular_sums(device, extent=128):
