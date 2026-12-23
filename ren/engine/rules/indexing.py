@@ -7,11 +7,11 @@ from ren.ir.op import GroupOp
 from .simplify import algebraic
 
 
-def gidx_offset(node: Node, n: int) -> int | None:
-    """Constant offset in GIDX + offset, aligned to an RNS limb."""
-    if node.op is Op.GIDX:
+def index_offset(node: Node, idx: Node, n: int) -> int | None:
+    """Constant offset from the output index, aligned to an RNS limb."""
+    if node is idx:
         return 0
-    if node.op is not Op.ADD or node.src[0].op is not Op.GIDX:
+    if node.op is not Op.ADD or node.src[0] is not idx:
         return None
     offset = node.src[1].const_val
     return offset if offset is not None and offset >= 0 and offset % n == 0 else None
@@ -53,13 +53,13 @@ def indexify(idx: Node) -> RuleSet:
 
     def index_store(target: Node, value: Node) -> Node | None:
         # Conversions and samplers write whole buffers.
-        if not _is_buffer_source(target) or value.base.op is Op.RANDOM or is_conversion_store_value(value):
+        if value.base.op is Op.RANDOM or is_conversion_store_value(value):
             return None
-        return target.index(idx).store(read(value))
+        return target.index(idx).store(read(value)).end(idx)
 
     return rules([
         (pat.n(dtype=dtypes.index), lambda n: algebraic.match(n)),
-        (pat(Op.STORE, (pat.target, pat.value)), index_store),
+        (pat.target(Op.PARAM).unwrap(Op.AS_RING).store(pat.value), index_store),
         (pat.view(Op.TO_RING, pat.value), _index_view),
         (pat.node(GroupOp.Elementwise), lambda node: node.replace(src=tuple(read(source) for source in node.src))),
     ])

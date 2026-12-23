@@ -11,7 +11,7 @@ import ren
 from ren.buffer import Buffer
 from ren.dtype import dtypes
 from ren.engine.realize import call_buffers
-from ren.ir import Node, Op
+from ren.ir import AxisType, Node, Op
 from ren.ir.call import get_output_slots
 from ren.poly import Poly
 from ren.ring import Domain, RingSpec
@@ -1032,7 +1032,8 @@ def test_jit_replay_builds_fresh_output_after_execution():
     ring = large_prime_ring(4)
     output = Buffer("python", ring.nbytes)
     param = Node.param(0, Node.from_buffer(output, ring.dtype))
-    body = Node.sink(param.index(Node.gidx(ring.storage_size)).store(Node.const(7, ring.dtype))).replace(arg=KernelInfo("python", ring))
+    idx = Node.range(ring.storage_size, 0, AxisType.WEAK)
+    body = Node.sink(param.index(idx).store(Node.const(7, ring.dtype)).end(idx)).replace(arg=KernelInfo("python", ring))
 
     def build(buffers):
         (result,) = buffers

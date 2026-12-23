@@ -6,11 +6,12 @@ from collections.abc import Iterable, Iterator, Sequence
 from ren.dtype import dtypes
 from ren.engine.pattern import RuleSet, pat, rules
 from ren.ir.node import AddrSpace, KernelInfo, Node, ParamArg, ProgramInfo, ToRingArg, ToRnsArg, python_alu
-from ren.ir.op import GroupOp, Op
+from ren.ir.op import AxisType, GroupOp, Op
 from ren.ir.call import get_output_slots, store_target
-from ren.ir.ranges import iteration_size, range_scopes
+from ren.ir.ranges import range_scopes, split_work_range
 from ren.polydist import PolyDist
 from ren.ring import RingSpec
+from ren.utils import unwrap
 
 
 def validate(nodes: Iterable[Node], ruleset: RuleSet) -> None:
@@ -32,20 +33,16 @@ _register = pat(Op.BUFFER).unwrap(Op.AFTER)
 
 _storage = rules([
     (pat.n(Op.STORE, (pat.target, pat.value)), lambda n, target, value: None if n.dtype is target.dtype is value.dtype else False),
-    (pat.n(Op.SINK, pat({Op.STORE, Op.END})), lambda n: isinstance(n.arg, KernelInfo) and bool(n.src)),
+    (pat.n(Op.SINK, pat({Op.STORE, Op.END}), dtype=dtypes.void), lambda n: bool(n.src)),
     (
         pat.n(Op.PARAM, (), dtype=dtypes.uints),
         lambda n: n.arg.addrspace is AddrSpace.GLOBAL if isinstance(n.arg, ParamArg) and n.arg.size is not None else None,
     ),
 ])
 
-_scalar = pat(GroupOp.Elementwise | {Op.GIDX, Op.LOAD, Op.CONST, Op.AFTER, Op.RANGE})
+_scalar = pat(GroupOp.Elementwise | {Op.LOAD, Op.CONST, Op.AFTER, Op.RANGE})
 scalar = _storage + rules([
     (pat.n(Op.CONST, (), dtype=dtypes.weakint), lambda n: isinstance(n.arg, int)),
-    (
-        pat.n(Op.GIDX, (pat.size(dtype=dtypes.index),), dtype=dtypes.index),
-        lambda n, size: n.arg is None and size.const_val is not None and size.const_val > 0,
-    ),
     (pat.n(Op.INDEX, (pat.buf({Op.PARAM, Op.CONST_ARRAY}), pat(dtype=dtypes.index))), lambda n, buf: n.dtype is buf.dtype),
     (pat(Op.PARAM).index(pat(dtype=dtypes.index)).store(_scalar), lambda: True),
     # Registers hold one word type; wider values stay temporaries of a single iteration.
@@ -60,8 +57,13 @@ scalar = _storage + rules([
             else n.dtype is n.src[0].dtype and len(n.src) >= 2 and all(dep.op in {Op.STORE, Op.END, Op.RANGE} for dep in n.src[1:])
         ),
     ),
-    (pat.n(Op.RANGE, (_scalar,), dtype=dtypes.index), lambda n: n.src[0].dtype is dtypes.index and isinstance(n.arg, int)),
-    (pat.n(Op.END, (pat({Op.STORE, Op.END}), pat(Op.RANGE)), dtype=dtypes.void), lambda n: n.arg is None),
+    (
+        pat.n(Op.RANGE, (pat.size(_scalar.op, dtype=dtypes.index),), dtype=dtypes.index),
+        lambda n, size: (
+            isinstance(n.axis_type, AxisType) and isinstance(n.axis_id, int) and (n.axis_type is AxisType.LOOP or (size.const_val or 0) > 0)
+        ),
+    ),
+    (pat.n(Op.END, (pat({Op.STORE, Op.END, Op.SINK}), pat(Op.RANGE)), dtype=dtypes.void), lambda n: n.arg is None),
     (
         pat.n(Op.CONST_ARRAY, (), dtype=(dtypes.uint32, dtypes.uint64)),
         lambda n: isinstance(n.arg, tuple) and bool(n.arg) and all(isinstance(v, int) and 0 <= v < 1 << (n.dtype.itemsize * 8) for v in n.arg),
@@ -112,7 +114,7 @@ _specialized_kernel = rules([(pat().sink(pat().store(pat(specialized_ops))), lam
 
 def _evaluate(node: Node, env: dict[Node, int]) -> int:
     """Value of an expression that is the same for every work item, given its loop variables."""
-    if node.op is Op.RANGE:
+    if node.op is Op.RANGE and node.axis_type is AxisType.LOOP:
         return env[node]
     if node.op is Op.CONST:
         return node.arg
@@ -148,15 +150,15 @@ def _iterations(loops: Sequence[Node], env: dict[Node, int]) -> Iterator[dict[No
         yield from _iterations(loops[1:], env)
 
 
-def _validate_structure(nodes: Sequence[Node], extent: int) -> None:
+def _validate_structure(nodes: Sequence[Node], axis: Node | None) -> None:
     """Check loops, registers, and the planes written to shared or looped outputs."""
     ranges, ends = range_scopes(nodes)
     if ranges[nodes[-1]]:
         raise ValueError("kernel uses a RANGE that no END closes")
 
     def values(expr: Node, user: Node | None = None) -> list[int]:
-        """Each value the expression takes over the iterations of the loops its user runs in."""
-        active = ranges[expr if user is None else user]
+        """Enumerate the serial iterations only. Each work item uses the same offset."""
+        active = ranges[expr if user is None else user] - {axis}
         loops = sorted(active, key=ends.__getitem__, reverse=True)
         return [_evaluate(expr, env) for env in _iterations(loops, {})]
 
@@ -168,7 +170,7 @@ def _validate_structure(nodes: Sequence[Node], extent: int) -> None:
             body, loop = node.src
             if ends[loop] != pos or loop not in ranges[body]:
                 raise ValueError("END must close one active RANGE exactly once")
-    if len({loop.arg for loop in ends}) != len(ends) or len(set(register_slots)) != len(register_slots):
+    if len({loop.axis_id for loop in ends}) != len(ends) or len(set(register_slots)) != len(register_slots):
         raise ValueError("kernel requires one RANGE per loop id and one BUFFER per register slot")
     for loop in ends:
         values(loop.src[0])
@@ -196,19 +198,20 @@ def _validate_structure(nodes: Sequence[Node], extent: int) -> None:
             if any(other is not store and not (reached[other] & own[store] or reached[store] & own[other]) for other in group):
                 raise ValueError("register accesses around a STORE must be ordered by dependencies")
 
-    # A STORE writes one GIDX plane per iteration. Planes written to one parameter must not overlap.
+    # Each iteration writes a plane. Planes written to one parameter must not overlap.
+    extent = unwrap(axis.src[0].const_val) if axis is not None else 1
     planes: defaultdict[Node, list[int]] = defaultdict(list)
     checked: set[Node] = set()
-    for store in nodes:
-        if store.op is not Op.STORE or (buf := store_target(store)).op is not Op.PARAM:
+    for store in nodes[-1].stores:
+        if (buf := store_target(store)).op is not Op.PARAM:
             continue
         idx = store.src[0].src[1]
-        gidx, offset = (idx.src if idx.src[0].op is Op.GIDX else idx.src[::-1]) if idx.op is Op.ADD else (idx, Node.const(0, dtypes.index))
+        base, offset = (idx.src if idx.src[0] is axis else idx.src[::-1]) if idx.op is Op.ADD else (idx, Node.const(0, dtypes.index))
         try:
-            written = values(offset, store) if gidx.op is Op.GIDX else None
+            written = values(offset, store) if base is axis else None
         except ValueError:
             written = None
-        if ranges[store] or planes[buf]:
+        if ranges[store] - {axis} or planes[buf]:
             checked.add(buf)
         planes[buf].extend(written if written is not None else [-1])
     for buf in checked:
@@ -220,17 +223,14 @@ def _validate_structure(nodes: Sequence[Node], extent: int) -> None:
 def validate_kernel(nodes: Sequence[Node]) -> None:
     """Check the structure, argument slots, and dependencies of a compute kernel."""
     kernel = nodes[-1]
-    if kernel.op is not Op.SINK:
-        raise ValueError("kernel requires a SINK")
+    if kernel.op is not Op.SINK or not isinstance(kernel.arg, KernelInfo):
+        raise ValueError("kernel requires a SINK with KernelInfo")
     is_specialized = _specialized_kernel.match(kernel) is True
     validate(nodes, specialized if is_specialized else modular)
     slots = [n.arg.slot for n in nodes if n.op is Op.PARAM]
     if len(set(slots)) != len(slots):
         raise ValueError("kernel requires one PARAM definition per slot")
     ops = {n.op for n in nodes}
-    structured = not ops.isdisjoint({Op.RANGE, Op.END, Op.BUFFER})
-    if not structured and set(kernel.stores) != set(kernel.src):
-        raise ValueError("kernel must contain only top-level STOREs")
 
     if kernel.arg.ring is None and (is_specialized or Op.MOD_REDUCE in ops):
         raise ValueError("polynomial kernels require a ring")
@@ -249,16 +249,19 @@ def validate_kernel(nodes: Sequence[Node]) -> None:
                 raise ValueError("TO_RING output size must match the destination ring")
         return
 
-    extent = iteration_size(nodes)
-    if Op.MOD_REDUCE in ops and extent != kernel.arg.ring.storage_size:
-        raise ValueError("GIDX size must match the ring's storage size for modular arithmetic")
+    axis, effects = split_work_range(kernel)
+    inner_axes = {n.axis_type for n in nodes if n.op is Op.RANGE and n is not axis}
+    if AxisType.WEAK in inner_axes:
+        raise ValueError("a kernel supports one outer work range")
+    if Op.MOD_REDUCE in ops and (axis is None or axis.src[0].const_val != kernel.arg.ring.storage_size):
+        raise ValueError("work range must match the ring's storage size for modular arithmetic")
     outputs = set(get_output_slots(kernel))
-    if structured or len(outputs) != len(kernel.src):
-        _validate_structure(nodes, extent)
+    if Op.BUFFER in ops or inner_axes or len(outputs) != len(kernel.stores):
+        _validate_structure(nodes, axis)
+    elif set(kernel.stores) != set(effects):
+        raise ValueError("kernel must contain only top-level STOREs")
     definitions = {s for n in nodes if n.op is Op.AFTER for s in n.src[1:]}
     for node in nodes:
-        if node.op is Op.GIDX and node.src[0].const_val != extent:
-            raise ValueError("a kernel must use the same GIDX size throughout")
         if node.op is Op.LOAD:
             buffer = node.src[0].src[0]
             if buffer.op is Op.PARAM and buffer.arg.slot in outputs:

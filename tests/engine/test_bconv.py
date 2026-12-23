@@ -13,7 +13,7 @@ from ren.backends.python import PythonRenderer
 from ren.dtype import dtypes
 from ren.engine.codegen import lower_calls, lower_kernel
 from ren.engine.rules import rns
-from ren.ir import Node, Op
+from ren.ir import AxisType, Node, Op
 from ren.ir.call import kernel_params
 from ren.poly import Poly
 from ren.ring import Domain, Residue, RingSpec
@@ -55,7 +55,8 @@ def test_bconv_exact_boundary_and_replay(dtype, mode, device):
     body, bindings = exported.export()
     linear = Poly.compile(body)
     (call,) = linear.src
-    assert call.body.arg.outs == (0,) and call.body.arg.threads == src.n
+    assert call.body.arg.outs == (0,)
+    assert call.body.arg.threads == (1 if device == "c" else src.n)
     Poly.run(linear, bindings)
     assert exported.tobytes() == expected
 
@@ -76,12 +77,12 @@ def test_bconv_shares_loads_and_writes_disjoint_planes():
     nodes = tuple(body.toposort())
     out, source = kernel_params(nodes)
     assert (out.arg.slot, out.size, source.arg.slot, source.size) == (0, dst.storage_size, 1, src.storage_size)
-    idx = Node.gidx(src.n)
+    idx = Node.range(src.n, 0, AxisType.WEAK)
     assert {n for n in nodes if n.op is Op.LOAD} == {source.index(idx + i * src.n).load() for i in range(2)}
-    assert [store.src[0] for store in body.src] == [out.index(idx + j * src.n) for j in range(3)]
-    assert not {n.op for n in nodes} & {Op.TO_RING, Op.TO_RNS, Op.FROM_RNS, Op.BUFFER, Op.RANGE}
-    lowered = lower_kernel(body, PythonRenderer.supported_dtypes)
-    assert all(n.dtype is not dtypes.uint128 for n in lowered.toposort())
+    assert [store.src[0] for store in body.stores] == [out.index(idx + j * src.n) for j in range(3)]
+    assert not {n.op for n in nodes} & {Op.TO_RING, Op.TO_RNS, Op.FROM_RNS, Op.BUFFER}
+    lowered = lower_kernel(body, PythonRenderer())
+    assert all(n.dtype is not dtypes.uint128 and n.op is not Op.RANGE for n in lowered.toposort())
 
 
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])

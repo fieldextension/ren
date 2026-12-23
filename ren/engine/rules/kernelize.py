@@ -1,6 +1,7 @@
 from ren.context import DEBUG
 from ren.engine.pattern import Gate, RuleSet, pat, rewrite, rules
-from ren.ir import GroupOp, Op
+from ren.ir import AxisType, GroupOp, Op
+from ren.ir.call import store_target
 from ren.ir.node import KernelInfo, Node
 from ren.dtype import dtypes
 
@@ -31,8 +32,8 @@ def _parameterize(bindings: dict[Node, tuple[Node, Node]]) -> RuleSet:
     AFTER nodes retain producer dependencies in the CALL arguments.
 
     Example:
-        STORE(INDEX(BUFFER_0, gidx), LOAD(INDEX(BUFFER_1, gidx)))
-      -> STORE(INDEX(PARAM(0), gidx), LOAD(INDEX(PARAM(1), gidx)))
+        STORE(INDEX(BUFFER_0, idx), LOAD(INDEX(BUFFER_1, idx)))
+      -> STORE(INDEX(PARAM(0), idx), LOAD(INDEX(PARAM(1), idx)))
     with bindings recording {BUFFER_0: (PARAM(0), BUFFER_0), BUFFER_1: (PARAM(1), dep_of_BUFFER_1)}.
     """
 
@@ -55,8 +56,7 @@ def _parameterize(bindings: dict[Node, tuple[Node, Node]]) -> RuleSet:
 
 def _split_store(store: Node) -> Node | None:
     """Turn a STORE into a compute or copy CALL, with the output buffer in slot 0."""
-    target = store.src[0]
-    out_buf = (target.src[0] if target.op is Op.INDEX else target).base
+    out_buf = store_target(store)
     if out_buf.op not in _storage_ops:
         return None
 
@@ -64,19 +64,19 @@ def _split_store(store: Node) -> Node | None:
     add_buffer(bindings, out_buf)
 
     lowered = rewrite(store, lower_ops + _parameterize(bindings), bottom_up=True)
-    stored, target_base = lowered.src[1].base, lowered.src[0].base
+    target, value = lowered.unwrap(Op.END).src
+    stored = value.base
     inputs = [dep for _, dep in bindings.values()]
     if stored.op is Op.RANDOM:
         stream = Node.const(stored.arg.stream_id, dtypes.uint64)
         sampler = stored.replace(src=(*stored.src, Node.param(len(inputs), stream)), arg=stored.arg.dist)
         inputs.append(stream)
         lowered = lowered.substitute({stored: sampler})
-    if target_base.op is Op.PARAM and stored.op is Op.PARAM:
-        lowered = stored.copy_to_device(target_base.device)
+    if target.base.op is Op.PARAM and stored.op is Op.PARAM:
+        lowered = stored.copy_to_device(target.device)
     elif stored.op is Op.COPY:
         lowered = stored
     else:
-        value = lowered.src[1]
         conv_src = stored.src[0] if is_conversion_store_value(value) and stored.src else None
         ring = conv_src.ring if conv_src is not None and conv_src.ring is not None else value.ring
         domain = conv_src.domain if conv_src is not None else value.domain
@@ -100,7 +100,7 @@ def prepare_kernel(body: Node) -> Node | None:
         for n in body.toposort():
             assert n.op not in GroupOp.Lowered, f"{n.op} should not exist after lower_ops"
     # Analyze polynomial bounds before expanding constants and indexing views.
-    idx = Node.gidx(body.arg.ring.storage_size)
+    idx = Node.range(body.arg.ring.storage_size, 0, AxisType.WEAK)
     analysis = analyze_ring_lowering(body)
     body = rewrite(body, lower_ring(analysis, idx), bottom_up=True, name="lower_ring")
     body = rewrite(body, indexify(idx), name="indexify")

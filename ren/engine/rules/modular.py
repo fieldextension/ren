@@ -5,7 +5,9 @@ from collections.abc import Sequence
 from ren.dtype import dtypes
 from ren.engine.pattern import pat, rules
 from ren.ir import Node, Op
+from ren.ir.ranges import split_work_range
 from ren.montgomery import context
+from ren.utils import unwrap
 
 
 def mod_add(a: Node, b: Node, p: Node) -> Node:
@@ -43,7 +45,8 @@ def mont_mul(a: Node, b: Node, p: Node, p_inv: Node) -> Node:
 def lower_modular(nodes: Sequence[Node]) -> Node:
     ring = nodes[-1].arg.ring
     lowered: dict[Node, Node] = {}
-    limb = Node.gidx(ring.storage_size) >> (ring.n.bit_length() - 1)
+    idx, _ = split_work_range(nodes[-1])
+    limb = unwrap(idx) >> (ring.n.bit_length() - 1)
 
     def table(values: tuple[int, ...]) -> Node:
         if len(set(values)) == 1:

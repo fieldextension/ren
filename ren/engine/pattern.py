@@ -183,6 +183,9 @@ class Pat(ScalarMixin):
     def store(self, value: Pat | int | None = None) -> Pat:
         return Pat(op=Op.STORE, src=(self, _to_pat(value) if value is not None else Pat()))
 
+    def end(self, loop: Pat) -> Pat:
+        return Pat(op=Op.END, src=(self, loop), dtype=dtypes.void)
+
     def unwrap(self, ops: Op | Iterable[Op], *, outer: str | None = None) -> Pat:
         """Match through these wrappers. Bind the original node to `outer` when supplied."""
         wrappers = (ops,) if isinstance(ops, Op) else ops

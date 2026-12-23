@@ -1,7 +1,6 @@
 from ren.dtype import dtypes
 from ren.engine.pattern import pat, rules
 from ren.ir import Op
-from ren.ir.ranges import iteration_size
 from ren.ir.node import Node
 from ren.renderer.cstyle import CStyleRenderer, cstyle_rules
 
@@ -27,6 +26,7 @@ static inline __attribute__((unused)) unsigned long long bitreverse64(unsigned l
 class CRenderer(CStyleRenderer):
     compiler = CCompiler()
     call_lowering = lowering.call_lowering
+    supports_gidx = False
     supported_dtypes = CStyleRenderer.supported_dtypes | {dtypes.uint128}
     _rules = (
         rules([
@@ -42,9 +42,7 @@ class CRenderer(CStyleRenderer):
             _PRELUDE,
             f"REN_KERNEL void {sink.arg.name}({params}) {{",
             *(f"  static const {decl}" for decl in tables),
-            f"  for (unsigned long long idx = 0; idx < {iteration_size(nodes)}ULL; idx++) {{",
-            *(f"    {line}" for line in lines),
-            "  }",
+            *(f"  {line}" for line in lines),
             "}\n",
         ])
 

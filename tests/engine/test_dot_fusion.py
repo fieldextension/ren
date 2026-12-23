@@ -9,7 +9,7 @@ from ren.context import Context
 from ren.dtype import dtypes
 from ren.engine.rules.dot_fusion import dot_steps, fuse_dots
 from ren.engine.schedule import export, schedule
-from ren.ir import Op
+from ren.ir import AxisType, Op
 from ren.ir.node import KernelInfo, Node, ParamArg
 from ren.ir.call import get_output_slots
 from ren.ring import Domain
@@ -19,7 +19,7 @@ from tests.utils import render_cuda, large_prime_ring, schedule_for
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
 def test_dot_steps_preserves_prefixes(dtype):
     ring = large_prime_ring(128, dtype)[:3]
-    idx = Node.gidx(ring.storage_size)
+    idx = Node.range(ring.storage_size, 0, AxisType.WEAK)
     loads = [Node(Op.PARAM, dtype, arg=ParamArg(i, ring.storage_size, "cuda:0")).index(idx).load() for i in range(5)]
     p0, p1, p2, p3 = [(loads[0] * x).mod_reduce(None) for x in loads[1:]]
     first = (p0 + p1).mod_reduce(None)
@@ -40,7 +40,7 @@ def test_dot_steps_preserves_prefixes(dtype):
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
 def test_dot_steps_rejects_unsupported_ops(dtype):
     ring = large_prime_ring(128, dtype)[:3]
-    idx = Node.gidx(ring.storage_size)
+    idx = Node.range(ring.storage_size, 0, AxisType.WEAK)
     slots = [Node(Op.PARAM, dtype, arg=ParamArg(i, ring.storage_size, "cuda:0")) for i in range(5)]
     loads = [s.index(idx).load() for s in slots]
     p0, p1 = [(loads[0] * x).mod_reduce(None) for x in loads[1:3]]
@@ -58,12 +58,14 @@ def test_dot_fusion_requires_compatible_indices(offsets, target_offset, fused, s
     inputs = [Node.new_buffer("cuda:0", 3 * ring.n, ring.dtype) for _ in range(3)]
     outputs = [Node.new_buffer("cuda:0", ring.storage_size, ring.dtype) for _ in range(2)]
     target, *params = [Node.param(i, buf) for i, buf in enumerate((outputs[0], *inputs))]
-    idx = Node.gidx(ring.storage_size)
+    idx = Node.range(ring.storage_size, 0, AxisType.WEAK)
     loads = [param.index(idx + offset if offset else idx).load() for param, offset in zip(params, (offsets[0], offsets[1], offsets[1]))]
     value = ((loads[0] * loads[1]).mod_reduce(None) + (loads[0] * loads[2]).mod_reduce(None)).mod_reduce(None)
     if scaled:
         value = (value * 3).mod_reduce(None)
-    body = Node.sink(target.index(idx + target_offset if target_offset else idx).store(value)).replace(arg=KernelInfo("cuda:0", ring, Domain.NTT))
+    body = Node.sink(target.index(idx + target_offset if target_offset else idx).store(value).end(idx)).replace(
+        arg=KernelInfo("cuda:0", ring, Domain.NTT)
+    )
     root = Node.sink(*(body.call(output, *inputs) for output in outputs))
 
     assert (fuse_dots(root, 8) is not root) is fused
@@ -80,7 +82,7 @@ def test_dot_fusion_accepts_scalar_coefficients(dtype):
 
     assert len(linear.src) == 1
     sink = linear.src[0].src[0]
-    assert len(sink.src) == 2
+    assert len(get_output_slots(sink)) == 2
     render_cuda(sink)
 
     a, b = list(range(ring.n)), list(reversed(range(ring.n)))
@@ -102,7 +104,7 @@ def test_dot_fusion_reuses_loads_with_mixed_scalar_outputs(dtype):
 
     assert len(linear.src) == 1
     sink = linear.src[0].src[0]
-    assert len(sink.src) == 3
+    assert len(get_output_slots(sink)) == 3
     # Each of the six inputs is loaded once, including x and y shared by all outputs.
     kernel = render_cuda(sink)
     assert kernel.count("__ldg(&buf") == 6
@@ -127,7 +129,7 @@ def test_dot_fusion_preserves_composite_outputs(dtype, shape):
         linear = schedule_for(*outputs(*inputs))
     assert len(linear.src) == 1
     ast = linear.src[0].body
-    assert len(ast.src) == 2
+    assert len(get_output_slots(ast)) == 2
     kernel = render_cuda(ast)
     assert kernel.count("__ldg(&buf") == 6
 
@@ -145,10 +147,10 @@ def test_dot_fusion_recognizes_repeated_body_once(monkeypatch):
     ring = large_prime_ring(128)[:3]
     bufs = [Node.new_buffer("cuda:0", ring.storage_size, ring.dtype) for _ in range(5)]
     target, *inputs = [Node.param(i, buf) for i, buf in enumerate(bufs[:4])]
-    idx = Node.gidx(ring.storage_size)
+    idx = Node.range(ring.storage_size, 0, AxisType.WEAK)
     x, a, b = [param.index(idx).load() for param in inputs]
     value = ((x * a).mod_reduce(None) + (x * b).mod_reduce(None)).mod_reduce(None)
-    body = Node.sink(target.index(idx).store(value)).replace(arg=KernelInfo("cuda:0", ring, Domain.NTT))
+    body = Node.sink(target.index(idx).store(value).end(idx)).replace(arg=KernelInfo("cuda:0", ring, Domain.NTT))
     root = Node.sink(body.call(*bufs[:4]), body.call(bufs[4], *bufs[1:4]))
 
     fusion_module = import_module("ren.engine.rules.dot_fusion")
@@ -169,7 +171,7 @@ def test_dot_fusion_recognizes_repeated_body_once(monkeypatch):
 
 def test_dot_steps_visits_shared_dag_once(monkeypatch):
     ring = large_prime_ring(128)[:3]
-    idx = Node.gidx(ring.storage_size)
+    idx = Node.range(ring.storage_size, 0, AxisType.WEAK)
     loads = [Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "cuda:0")).index(idx).load() for i in range(4)]
     p, q, value = [(loads[0] * x).mod_reduce(None) for x in loads[1:]]
     for _ in range(16):
@@ -206,14 +208,15 @@ def test_dot_steps_visits_shared_dag_once(monkeypatch):
 )
 def test_dot_body_reuses_indirectly_shared_loads(dtype, rows):
     ring = large_prime_ring(128, dtype)[:3]
-    idx = Node.gidx(ring.storage_size)
+    idx = Node.range(ring.storage_size, 0, AxisType.WEAK)
     params = [Node(Op.PARAM, dtype, arg=ParamArg(i, ring.storage_size, "cuda:0")) for i in range(len(rows) + 8)]
     loads = [param.index(idx).load() for param in params[len(rows) :]]
     values = []
     for row in rows:
         products = [(loads[a] * loads[b]).mod_reduce(None) for a, b in row]
         values.append(reduce(lambda a, b: (a + b).mod_reduce(None), products))
-    body = Node.sink(*(param.index(idx).store(value) for param, value in zip(params, values))).replace(arg=KernelInfo("cuda:0", ring, Domain.NTT))
+    stores = Node.sink(*(param.index(idx).store(value) for param, value in zip(params, values)))
+    body = Node.sink(stores.end(idx)).replace(arg=KernelInfo("cuda:0", ring, Domain.NTT))
     kernel = render_cuda(body)
     # Shared inputs are loaded once across rows with different products.
     assert kernel.count("__ldg(&buf") == 8
@@ -259,7 +262,7 @@ def test_dot_fusion_projects_all_digit_segments(dtype, nested):
     assert {k.src[0].arg.ring for k in kernels} == {ring[start : start + 2] for start in (0, 2, 4)}
     for kernel in kernels:
         sink = kernel.src[0]
-        assert len(sink.src) == 2
+        assert len(get_output_slots(sink)) == 2
         render_cuda(sink)
 
 
@@ -311,9 +314,9 @@ def test_dot_fusion_keeps_all_dependencies_of_shared_input():
     shared = x.base.as_extern(bindings.index(x.base))
     kernels = [n for n in root.toposort() if n.op is Op.CALL]
     assert len(kernels) == 2
-    idx = Node.gidx(ring.storage_size)
+    idx = Node.range(ring.storage_size, 0, AxisType.WEAK)
     target, source = (Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "cuda:0")) for i in range(2))
-    copy_body = Node(Op.SINK, src=(target.index(idx).store(source.index(idx).load()),), arg=kernels[0].src[0].arg)
+    copy_body = Node(Op.SINK, src=(target.index(idx).store(source.index(idx).load()).end(idx),), arg=kernels[0].src[0].arg)
     markers = [Node(Op.CALL, src=(copy_body, fresh().base, shared)) for _ in kernels]
     marked = [k.substitute({shared: shared.after(marker)}) for k, marker in zip(kernels, markers)]
     root = root.substitute(dict(zip(kernels, marked)))
@@ -321,7 +324,7 @@ def test_dot_fusion_keeps_all_dependencies_of_shared_input():
         assert fuse_dots(root, tile_size) is root
     fused = fuse_dots(root, 8)
     order = list(fused.toposort())
-    tiles = [n for n in order if n.op is Op.CALL and len(n.src[0].src) > 1]
+    tiles = [n for n in order if n.op is Op.CALL and len(get_output_slots(n.body)) > 1]
     assert len(tiles) == 1
     assert all(marker in order and order.index(marker) < order.index(tiles[0]) for marker in markers)
     assert all(old not in order for old in marked)

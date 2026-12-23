@@ -83,7 +83,7 @@ def _lower_const_poly(n: Node, c: Node, idx: Node) -> Node | None:
 
     Example (COEFF, n=4):
         AS_RING(CONST(7), ring=R, domain=COEFF)
-      -> AS_RING(WHERE((GIDX & 3) == 0, MOD_REDUCE(7, R), MOD_REDUCE(0, R)), R, COEFF)
+      -> AS_RING(WHERE((idx & 3) == 0, MOD_REDUCE(7, R), MOD_REDUCE(0, R)), R, COEFF)
 
     Example (NTT):
         AS_RING(CONST(7), ring=R, domain=NTT)

@@ -1,6 +1,11 @@
 from enum import IntEnum, Enum, auto
 
 
+class AxisType(IntEnum):
+    WEAK = auto()  # Independent iterations may run in parallel.
+    LOOP = auto()  # Iterations run in order.
+
+
 class Op(IntEnum):
     # -- ALU --
     ADD = auto()
@@ -23,7 +28,7 @@ class Op(IntEnum):
     INTT = auto()  # Inverse NTT: NTT -> COEFF domain
 
     # -- Graph structure --
-    SINK = auto()  # Root node collecting all outputs; src = tuple of result nodes
+    SINK = auto()  # Collect outputs or group effects that share a loop exit
     CONST = auto()  # Scalar constant (arg=value); ring semantics applied by AS_RING wrapper
 
     # -- Elementwise indexing and lowered kernel ops --
@@ -44,7 +49,7 @@ class Op(IntEnum):
     INDEX = auto()  # Pointer arithmetic: INDEX(slot, idx_expr) computes address
     LOAD = auto()  # Dereference: LOAD(INDEX(...)) reads from buffer
     STORE = auto()  # Write: STORE(INDEX(target, idx), value) writes value to buffer
-    RANGE = auto()  # Loop variable counting from 0 below src[0] (arg=id unique in the kernel)
+    RANGE = auto()  # Index in [0, src[0]), arg=(axis type, kernel-local id)
     END = auto()  # Loop exit: END(body, RANGE) runs body once per iteration; consumers run after the loop
 
     # -- Scheduling / materialization --
