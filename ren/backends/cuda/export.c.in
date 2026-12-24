@@ -4,48 +4,7 @@
 
 $data
 
-struct $prefix {
-  CUdevice device;
-  CUcontext ctx;
-  CUdeviceptr buffers[$buffers];
-  CUmodule modules[$modules];
-  CUfunction functions[$modules];
-  int blocks[$blocks];
-};
-
 #define CHECK(call) do { status = (call); if (status != CUDA_SUCCESS) goto done; } while (0)
-
-void ${prefix}_destroy($prefix *s) {
-  if (!s) return;
-  if (cuCtxPushCurrent(s->ctx) == CUDA_SUCCESS) {
-    for (size_t i = 0; i < $buffers; ++i) if (s->buffers[i]) cuMemFree(s->buffers[i]);
-    for (size_t i = 0; i < $modules; ++i) if (s->modules[i]) cuModuleUnload(s->modules[i]);
-    cuCtxPopCurrent(&(CUcontext){0});
-  }
-  cuDevicePrimaryCtxRelease(s->device);
-  free(s);
-}
-
-int ${prefix}_create(int device, $prefix **result) {
-  *result = NULL;
-  $prefix *s = calloc(1, sizeof(*s));
-  if (!s) return CUDA_ERROR_OUT_OF_MEMORY;
-
-  CUresult status;
-  int pushed = 0;
-  CHECK(cuInit(0));
-  CHECK(cuDeviceGet(&s->device, device));
-  CHECK(cuDevicePrimaryCtxRetain(&s->ctx, s->device));
-  CHECK(cuCtxPushCurrent(s->ctx));
-  pushed = 1;
-$init
-done:
-  if (pushed) cuCtxPopCurrent(&(CUcontext){0});
-  if (status == CUDA_SUCCESS) *result = s;
-  else if (s->ctx) ${prefix}_destroy(s);
-  else free(s);
-  return status;
-}
 
 static inline int read_output(void *(*next)(void *, size_t, size_t), void *ctx, size_t slot, CUdeviceptr src, size_t bytes) {
   void *dst = next(ctx, slot, bytes);
@@ -53,11 +12,4 @@ static inline int read_output(void *(*next)(void *, size_t, size_t), void *ctx, 
   return cuMemcpyDtoH(dst, src, bytes);
 }
 
-$signature {
-  int status = cuCtxPushCurrent(s->ctx);
-  if (status != CUDA_SUCCESS) return status;
-$run
-done:
-  cuCtxPopCurrent(&(CUcontext){0});
-  return status;
-}
+$functions

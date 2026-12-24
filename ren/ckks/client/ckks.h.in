@@ -1,0 +1,53 @@
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+#define ${NAME}_N $n
+#define ${NAME}_SLOTS (${NAME}_N / 2)
+#define ${NAME}_LEVEL $level
+#define ${NAME}_SEED_BYTES $seed_bytes
+#define ${NAME}_KEYGEN_BUFFER_BYTES $buffer_bytes
+
+typedef struct ${name}_client ${name}_client;
+typedef struct { double re, im; } ${name}_slot;
+
+// Keys and ciphertexts use Ren's prime-major NTT representation.
+typedef struct { unsigned char data[$key_bytes]; } ${name}_secret_key;
+typedef struct { unsigned char a[$key_bytes], b[$key_bytes]; } ${name}_public_key;
+typedef struct { unsigned char a[$poly_bytes], b[$poly_bytes]; } ${name}_ciphertext;
+typedef struct {
+$fields
+} ${name}_evaluation_keys;
+
+typedef struct {
+  void *data;
+  size_t capacity;
+  int (*write)(void *ctx, const void *data, size_t bytes);
+  void *ctx;
+} ${name}_key_output;
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Each handle supports one synchronous call at a time. The caller owns the inputs and outputs.
+// Return zero on success, a positive CUDA error, or -1 on a client or write error.
+int ${name}_client_create(int device, ${name}_client **out);
+void ${name}_client_destroy(${name}_client *client);
+
+// Generate a fresh secret seed with a cryptographic RNG for every keygen and encrypt call.
+// To retain all evaluation keys, pass {keys, sizeof(*keys), NULL, NULL}.
+// To stream them, provide at least ${NAME}_KEYGEN_BUFFER_BYTES and a write callback.
+// Each batch contains whole digits in ${name}_evaluation_keys order. Consume it before
+// returning zero. A nonzero return stops keygen. Discard partial output on error.
+int ${name}_keygen(int device, const uint8_t seed[${NAME}_SEED_BYTES],
+               ${name}_secret_key *secret, ${name}_public_key *pk, ${name}_key_output eval);
+// Encrypt up to ${NAME}_SLOTS complex values. The remaining slots are zero.
+int ${name}_encrypt(${name}_client *client, const ${name}_public_key *pk, const ${name}_slot *values, size_t count,
+                const uint8_t seed[${NAME}_SEED_BYTES], ${name}_ciphertext *out);
+// Write the first count slots to values.
+int ${name}_decrypt(${name}_client *client, const ${name}_secret_key *secret, const ${name}_ciphertext *in, ${name}_slot *values, size_t count);
+
+#ifdef __cplusplus
+}
+#endif

@@ -1,10 +1,11 @@
-"""Emit a standalone CUDA driver API launcher for a compiled schedule."""
+"""Emit CUDA driver API launchers with shared tables and compiled kernels."""
 
 import json
 from pathlib import Path
 from string import Template
 
 from ren.engine.realize import compile_linear
+from ren.export import Capture
 from ren.ir import Node, Op
 from ren.renderer.cstyle import c_args
 
@@ -21,12 +22,7 @@ def _header(prefix: str, inputs: list[Node], outputs: list[Node], seed: Node | N
     )
     if seed is not None:
         sizes += f"\n// Generate a fresh secret seed with a cryptographic RNG for each run.\n#define {prefix}_seed_bytes {_nbytes(seed)}"
-    return f"""#pragma once
-#include <stddef.h>
-#ifdef __cplusplus
-extern "C" {{
-#endif
-{sizes}
+    return f"""{sizes}
 typedef struct {prefix} {prefix};
 // Return zero on success. Each handle supports one synchronous run at a time.
 int {prefix}_create(int device, {prefix} **result);
@@ -34,27 +30,21 @@ int {prefix}_create(int device, {prefix} **result);
 // Slots arrive in order starting at zero. The previous copy is complete when next is called again.
 {signature};
 void {prefix}_destroy({prefix} *s);
-#ifdef __cplusplus
-}}
-#endif
 """
 
 
-def export_cuda(name: str, linear: Node, inputs: list[Node], outputs: list[Node], seed: Node | None) -> dict[str, str]:
+def _entry(prefix: str, capture: Capture, data: dict[bytes, str], template: Template) -> tuple[str, str]:
+    linear, inputs, outputs, seed = capture
     linear = compile_linear(linear)
     slots = {dst: i for i, dst in enumerate(outputs)}
     buffers = [n for n in linear.toposort() if n.op in {Op.PARAM, Op.TABLE, Op.ALLOC} and n not in slots]
     pointers = {node: f"s->buffers[{i}]" for i, node in enumerate(buffers)}
     modules: dict[Node, int] = {}
     blocks: dict[tuple[Node, int], str] = {}
-    data, init, run = [], [], []
+    init, run = [], []
 
     def embed(blob: bytes) -> str:
-        var = f"data_{len(data)}"
-        lines = (blob[i : i + 32] for i in range(0, len(blob), 32))
-        literal = "\n".join('"' + "\\x" + line.hex(" ").replace(" ", "\\x") + '"' for line in lines)
-        data.append(f"static const unsigned char {var}[] =\n{literal};")
-        return var
+        return data.setdefault(blob, f"data_{len(data)}")
 
     def address(node: Node) -> str:
         storage, offset = node.buffer_view
@@ -101,18 +91,37 @@ def export_cuda(name: str, linear: Node, inputs: list[Node], outputs: list[Node]
         args = ", ".join(f"&{value}" for value in values)
         run.append(f"cuLaunchKernel({fn}, {dims}, {info.shared_mem}, NULL, (void*[]){{{args}}}, NULL)")
 
-    prefix = f"ren_{name}"
     seed_arg = f", const unsigned char seed[{prefix}_seed_bytes]" if seed is not None else ""
     signature = f"int {prefix}_run({prefix} *s, const void *const inputs[]{seed_arg}, void *(*next)(void *, size_t slot, size_t bytes), void *ctx)"
-    source = Template(Path(__file__).with_name("export.c.in").read_text()).substitute(
-        name=name,
+    source = template.substitute(
         prefix=prefix,
         signature=signature,
-        data="\n".join(data),
         buffers=len(buffers),
         modules=max(1, len(modules)),
         blocks=max(1, len(blocks)),
         init="\n".join(f"  CHECK({op});" for op in init),
         run="\n".join(f"  CHECK({op});" for op in run),
     )
-    return {f"{name}.h": _header(prefix, inputs, outputs, seed, signature), f"{name}.c": source}
+    return _header(prefix, inputs, outputs, seed, signature), source
+
+
+def export_cuda(name: str, entries: dict[str, Capture]) -> dict[str, str]:
+    template = Template(Path(__file__).with_name("entry.c.in").read_text())
+    data: dict[bytes, str] = {}
+    header = ["#pragma once", "#include <stddef.h>", "#ifdef __cplusplus", 'extern "C" {', "#endif"]
+    functions = []
+    for prefix, capture in entries.items():
+        decl, body = _entry(prefix, capture, data, template)
+        header.append(decl)
+        functions.append(body)
+    header.extend(["#ifdef __cplusplus", "}", "#endif"])
+
+    arrays = []
+    for blob, var in data.items():
+        lines = (blob[i : i + 32] for i in range(0, len(blob), 32))
+        literal = "\n".join('"' + "\\x" + line.hex(" ").replace(" ", "\\x") + '"' for line in lines)
+        arrays.append(f"static const unsigned char {var}[] =\n{literal};")
+    source = Template(Path(__file__).with_name("export.c.in").read_text()).substitute(
+        name=name, data="\n".join(arrays), functions="\n".join(functions)
+    )
+    return {f"{name}.h": "\n".join(header) + "\n", f"{name}.c": source}

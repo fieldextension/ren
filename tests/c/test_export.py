@@ -172,3 +172,37 @@ def test_link_two_exports(tmp_path):
 
     (tmp_path / "main.c").write_text('#include "square.h"\n#include "mod_add_u32.h"\nint main(void) { return 0; }\n')
     subprocess.run([*CC, "-std=c11", "-Werror=unused-function", "main.c", "square.c", "mod_add_u32.c", "-o", "caller"], cwd=tmp_path, check=True)
+
+
+def test_export_multiple_functions(tmp_path):
+    ring = mixed_prime_ring(16)
+
+    def sample_square(rng=None):
+        x = Poly.ternary(ring, rng=rng).ntt()
+        return x * x
+
+    def square(x):
+        return (x * x).intt()
+
+    seed = bytes(range(32))
+    x = sample_square(ChaChaRng("python", seed)).realize()
+    files = ren.export({"sample_square": (sample_square, ()), "square": (square, (x,))}, name="ops")
+    for name, source in files.items():
+        (tmp_path / name).write_text(source)
+    (tmp_path / "main.c").write_text("""
+#include "ops.h"
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(void) {
+  unsigned char seed[ren_ops_sample_square_seed_bytes];
+  if (!fread(seed, sizeof seed, 1, stdin)) return 1;
+  void *x = malloc(ren_ops_sample_square_slot0_bytes), *y = malloc(ren_ops_square_slot1_bytes);
+  ren_ops_sample_square((void *[]){x}, malloc(ren_ops_sample_square_scratch_bytes), seed);
+  ren_ops_square((void *[]){x, y}, malloc(ren_ops_square_scratch_bytes));
+  return !fwrite(y, ren_ops_square_slot1_bytes, 1, stdout);
+}
+""")
+    subprocess.run([*CC, "-std=c11", "-O2", "main.c", "ops.c", "-o", "caller"], cwd=tmp_path, check=True)
+    result = subprocess.run(["./caller"], cwd=tmp_path, input=seed, stdout=subprocess.PIPE, check=True)
+    assert result.stdout == square(x).tobytes()
