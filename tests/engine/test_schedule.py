@@ -7,7 +7,8 @@ from ren.backends.python import PythonRenderer
 from ren.buffer import Buffer
 from ren.dtype import dtypes
 from ren.engine.codegen import lower_kernel
-from ren.engine.realize import call_buffers, compile_linear, link_linear, run_call, run_linear
+from ren.engine.compile import compile_linear
+from ren.engine.realize import call_buffers, link_linear, run_call, run_linear
 from ren.poly import Poly
 from ren.ir import AxisType, Op, spec
 from ren.ir.node import KernelInfo, Node, ParamArg, RandomArg, ToRingArg, ToRnsArg

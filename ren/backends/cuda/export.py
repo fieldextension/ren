@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from string import Template
 
-from ren.engine.realize import compile_linear
+from ren.engine.compile import compile_linear
 from ren.ir import Node, Op
 from ren.renderer.cstyle import c_args
 

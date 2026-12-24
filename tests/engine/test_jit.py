@@ -86,7 +86,7 @@ def test_jit_capture_preserves_surviving_polys(source: str, prune: bool):
 
 @pytest.mark.parametrize("prune", [False, True])
 def test_jit_view_output_computes_producer_once(prune: bool):
-    from ren.engine.realize import compile_linear
+    from ren.engine.compile import compile_linear
 
     ring = large_prime_ring(4)
     small = ring[:2]
@@ -1025,7 +1025,7 @@ def test_jit_replay_does_not_mutate_or_retain_inputs_after_exception(monkeypatch
 
 
 def test_jit_replay_builds_fresh_output_after_execution():
-    from ren.engine.realize import compile_linear
+    from ren.engine.compile import compile_linear
     from ren.ir.node import KernelInfo
 
     jit_module = importlib.import_module("ren.engine.jit")
