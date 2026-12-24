@@ -12,7 +12,8 @@ from ren.backend import GraphRunner
 from ren.buffer import Buffer
 from ren.device import Device
 from ren.dtype import DType
-from ren.engine.realize import bind_alloc, bind_extern, capturing, compile_linear, compile_replay, link_linear, run_linear
+from ren.engine.compile import compile_linear
+from ren.engine.realize import bind_alloc, bind_extern, capturing, compile_replay, link_linear, run_linear
 from ren.engine.schedule import schedule
 from ren.ir import Node, Op
 from ren.ir.call import get_output_slots

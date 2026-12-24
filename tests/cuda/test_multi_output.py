@@ -13,7 +13,8 @@ from ren.context import Context
 from ren.dtype import dtypes
 from ren.device import Device
 from ren.engine.codegen import lower_kernel
-from ren.engine.realize import call_args, compile_linear, resolve_buffer
+from ren.engine.compile import compile_linear
+from ren.engine.realize import call_args, resolve_buffer
 from ren.ir import AxisType, Op
 from ren.ir.node import KernelInfo, Node, ParamArg
 from ren.ir.call import get_output_slots

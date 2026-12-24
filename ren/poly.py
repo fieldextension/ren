@@ -13,7 +13,8 @@ from ren.prof import trace
 from ren.random import ChaChaRng, reserve_stream
 from ren.utils import disable_gc, unwrap
 from ren.engine.schedule import export, schedule
-from ren.engine.realize import bind_alloc, bind_extern, capturing, compile_linear, link_linear, run_linear
+from ren.engine.compile import compile_linear
+from ren.engine.realize import bind_alloc, bind_extern, capturing, link_linear, run_linear
 from ren.ir.node import Node, Op
 from ren.mixin import OpMixin
 from ren.polydist import PolyDist, SparseTernary, Ternary, UniformBounded, UniformModQ

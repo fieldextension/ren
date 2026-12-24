@@ -10,7 +10,8 @@ from ren.backends.cuda.kernels import load_kernel
 from ren.backends.cuda.ntt import _build_merge_ntt_schedule
 from ren.buffer import Buffer
 from ren.dtype import dtypes
-from ren.engine.realize import call_args, compile_linear, link_linear, resolve_buffer
+from ren.engine.compile import compile_linear
+from ren.engine.realize import call_args, link_linear, resolve_buffer
 from ren.poly import Poly
 from ren.ir import Op
 from ren.ir.node import KernelInfo, Node, ParamArg

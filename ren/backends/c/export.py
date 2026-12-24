@@ -4,7 +4,7 @@ from dataclasses import replace
 
 from ren.device import Device
 from ren.engine.codegen import render_kernel
-from ren.engine.realize import prepare_linear
+from ren.engine.compile import prepare_linear
 from ren.ir import Node, Op
 from ren.renderer.cstyle import c_args, c_array
 

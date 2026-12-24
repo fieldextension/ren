@@ -11,7 +11,7 @@ from ren.backends.cuda.renderer import CUDARenderer
 from ren.device import Device
 from ren.dtype import dtypes
 from ren.engine.codegen import render_kernel
-from ren.engine.realize import compile_linear
+from ren.engine.compile import compile_linear
 from ren.ir import AxisType, Node, Op
 from ren.ir.node import KernelInfo, ParamArg, ToRingArg, ToRnsArg
 from ren.ir.call import kernel_params
