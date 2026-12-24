@@ -9,12 +9,20 @@ from ren.allocator import BufferSpec
 from ren.backends.cuda import api as cuda
 from ren.backends.cuda.allocator import CUDAAllocator
 from ren.backends.cuda.backend import CUDABackend
+from ren.buffer import Buffer
 
 
 @pytest.mark.requires_cuda
 def test_backend_allocator(cuda_device: CUDABackend):
     allocator = assert_type(cuda_device.allocator, CUDAAllocator)
     assert allocator.backend is cuda_device
+
+
+@pytest.mark.requires_cuda
+def test_copyin_readonly_words_across_staging_buffers(cuda_device: CUDABackend):
+    data = bytes(CUDAAllocator.STAGING_SIZE) + b"tail"
+    buf = Buffer(cuda_device.device, len(data)).copyin(memoryview(data).cast("I"))
+    assert buf.as_buffer() == data
 
 
 @pytest.fixture
