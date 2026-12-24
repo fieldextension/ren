@@ -26,6 +26,19 @@ from ren.ring import Domain
 from tests.utils import _ring, cuda_function, render_cuda
 
 
+def test_graph_instantiate(monkeypatch: pytest.MonkeyPatch):
+    drv = cuda_api._drv
+    instantiate = Mock(return_value=(drv.CUresult.CUDA_SUCCESS, "exec_handle"))
+    monkeypatch.setattr(drv, "cuGraphInstantiateWithParams", instantiate)
+
+    assert cuda_api.graph_instantiate("graph", 7) == "exec_handle"
+    (call,) = instantiate.call_args_list
+    graph, params = call.args
+    assert graph == "graph"
+    assert int(params.flags) == int(drv.CUgraphInstantiate_flags.CUDA_GRAPH_INSTANTIATE_FLAG_UPLOAD)
+    assert int(params.hUploadStream) == 7
+
+
 def test_generated_kernel_name_is_stable():
     """A domain-only difference must not churn the symbol name or rendered source."""
     ring = _ring(8, [60, 60])  # uint64
@@ -340,6 +353,16 @@ def test_jit_copy_then_compute(monkeypatch: pytest.MonkeyPatch, graph: int, sour
     for output, value in zip(outputs, (2, 5, 9), strict=True):
         assert output.tolist() == [value + 1] + [value] * (ring.n - 1)
     copy_and_add.clear_jit()
+
+
+@pytest.mark.requires_cuda
+def test_graph_refreshes_host_data_with_fixed_addresses():
+    ring = _ring(64, [60])
+    upload = ren.jit(lambda x: x.to("cuda:0"), static_output=True)
+    with Context(GRAPH=1):
+        for value in (2, 5, 9):
+            values = [value] * ring.n
+            assert upload(Poly(values, ring, device="python")).tolist() == values
 
 
 @pytest.mark.requires_cuda

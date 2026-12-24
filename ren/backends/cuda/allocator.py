@@ -73,28 +73,18 @@ class CUDAAllocator(Allocator[CUDAPointer]):
         free_fn(buf)
 
     def _copyin(self, buf: CUDAPointer, src: memoryview) -> None:
-        nbytes = src.nbytes
-        if nbytes == 0:
-            return
         cuda.ctx_set_current(self.backend.context)
-
-        # For writable memoryviews, extract the base address once and use
-        # pointer arithmetic per chunk (fast path, zero-copy).
-        # For readonly memoryviews (e.g. from bytes), from_buffer() is
-        # unavailable so we use per-chunk bytes() copies bounded by
-        # STAGING_SIZE instead of copying the entire buffer upfront.
-        readonly = src.readonly
-        src_base = 0 if readonly else ctypes.addressof(ctypes.c_char.from_buffer(src))
-        for offset in range(0, nbytes, self.STAGING_SIZE):
-            chunk = min(self.STAGING_SIZE, nbytes - offset)
+        # Slice in elements so even a strided input only needs one contiguous chunk at a time.
+        step = self.STAGING_SIZE // src.itemsize
+        for start in range(0, len(src), step):
+            chunk = src[start : start + step]
             idx = self._staging_next
-            self._staging_next = (self._staging_next + 1) % self.STAGING_COUNT
+            self._staging_next = (idx + 1) % self.STAGING_COUNT
+            staging = self._staging_bufs[idx]
             cuda.event_synchronize(self._staging_events[idx])
-            if readonly:
-                ctypes.memmove(int(self._staging_bufs[idx]), bytes(src[offset : offset + chunk]), chunk)
-            else:
-                ctypes.memmove(int(self._staging_bufs[idx]), src_base + offset, chunk)
-            cuda.memcpy_htod_async(int(buf) + offset, self._staging_bufs[idx], chunk, self.backend.stream)
+            view = ctypes.memoryview_at(staging, self.STAGING_SIZE)
+            view[: chunk.nbytes] = chunk.cast("B") if chunk.c_contiguous else chunk.tobytes()
+            cuda.memcpy_htod_async(int(buf) + start * src.itemsize, staging, chunk.nbytes, self.backend.stream)
             cuda.event_record(self._staging_events[idx], self.backend.stream)
 
     def _copyout(self, dest: memoryview, buf: CUDAPointer) -> None:

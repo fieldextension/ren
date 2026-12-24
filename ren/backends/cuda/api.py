@@ -55,12 +55,6 @@ def _check(res: Any) -> Any:
     return rest[0] if len(rest) == 1 else tuple(rest)
 
 
-def _as_graph_node_array(nodes: list[Any] | tuple[Any, ...] | None) -> tuple[Any | None, int]:
-    if not nodes:
-        return None, 0
-    return tuple(nodes), len(nodes)
-
-
 def get_arch(device_id: int) -> str:
     major, minor = _check(_drv.cuDeviceComputeCapability(device_id))
     return f"sm_{major}{minor}"
@@ -205,19 +199,8 @@ def graph_create(flags: int = 0) -> Any:
     return _check(_drv.cuGraphCreate(flags))
 
 
-def graph_add_kernel_node(graph: Any, dependencies: list[Any] | tuple[Any, ...] | None, node_params: Any) -> Any:
-    deps, ndeps = _as_graph_node_array(dependencies)
-    return _check(_drv.cuGraphAddKernelNode(graph, deps, ndeps, node_params))
-
-
-def graph_add_memcpy_node(graph: Any, dependencies: list[Any] | tuple[Any, ...] | None, copy_params: Any, ctx: Any | None = None) -> Any:
-    deps, ndeps = _as_graph_node_array(dependencies)
-    return _check(_drv.cuGraphAddMemcpyNode(graph, deps, ndeps, copy_params, ctx))
-
-
-def graph_add_event_record_node(graph: Any, dependencies: list[Any] | tuple[Any, ...] | None, event: int) -> Any:
-    deps, ndeps = _as_graph_node_array(dependencies)
-    return _check(_drv.cuGraphAddEventRecordNode(graph, deps, ndeps, event))
+def graph_add_node(graph: Any, dependencies: list[Any], params: Any) -> Any:
+    return _check(_drv.cuGraphAddNode(graph, dependencies or None, None, len(dependencies), params))
 
 
 def graph_instantiate(graph: Any, stream: int) -> Any:
@@ -242,85 +225,69 @@ def graph_destroy(graph: Any) -> None:
     _check(_drv.cuGraphDestroy(graph))
 
 
-def graph_exec_kernel_node_set_params(graph_exec: Any, node: Any, params: Any) -> None:
-    _check(_drv.cuGraphExecKernelNodeSetParams(graph_exec, node, params))
+def graph_exec_node_set_params(graph_exec: Any, node: Any, params: Any) -> None:
+    _check(_drv.cuGraphExecNodeSetParams(graph_exec, node, params))
 
 
-def graph_exec_memcpy_node_set_params(graph_exec: Any, node: Any, params: Any, ctx: Any | None = None) -> None:
-    _check(_drv.cuGraphExecMemcpyNodeSetParams(graph_exec, node, params, ctx))
+def _kernel_args(args: list[Any]) -> Any:
+    return (c_void_p * len(args))(*(addressof(arg) for arg in args))
 
 
-def make_kernel_node_params(
-    func: Any,
-    grid: tuple[int, ...],
-    block: tuple[int, ...],
-    args: list[Any],
-    shared_mem: int = 0,
-) -> tuple[Any, Any]:
-    """Build a ``CUDA_KERNEL_NODE_PARAMS`` for graph node creation/update.
-
-    Returns ``(params, refs)`` — *refs* must be kept alive to prevent GC
-    of the internal pointer array that ``params.kernelParams`` references.
-
-    After mutating ``args[i].value`` in-place, the same *params* struct
-    picks up the new values through the pointer chain — just pass it to
-    ``graph_exec_kernel_node_set_params`` again.
-    """
-    KNP = _drv.CUDA_KERNEL_NODE_PARAMS
-    gx, gy, gz = (*grid, 1, 1, 1)[:3]
-    bx, by, bz = (*block, 1, 1, 1)[:3]
-
-    # Build kernelParams void** (same layout as launch_kernel).
-    param_array = (c_void_p * len(args))()
-    for i, w in enumerate(args):
-        param_array[i] = addressof(w)
-
-    params = KNP()
-    params.func = func
-    params.gridDimX = gx
-    params.gridDimY = gy
-    params.gridDimZ = gz
-    params.blockDimX = bx
-    params.blockDimY = by
-    params.blockDimZ = bz
-    params.sharedMemBytes = shared_mem
-    params.kernelParams = addressof(param_array)
-    params.extra = 0
-    return params, param_array
-
-
-_CU_MEMORYTYPE_HOST = _drv.CUmemorytype.CU_MEMORYTYPE_HOST
-_CU_MEMORYTYPE_DEVICE = _drv.CUmemorytype.CU_MEMORYTYPE_DEVICE
-
-
-def _make_memcpy_params(dst: int, nbytes: int) -> Any:
-    """Build base ``CUDA_MEMCPY3D`` with common destination/dimension fields."""
-    params = _drv.CUDA_MEMCPY3D()
-    params.srcPitch = nbytes
-    params.srcHeight = 1
-    params.dstMemoryType = _CU_MEMORYTYPE_DEVICE
-    params.dstDevice = dst
-    params.dstPitch = nbytes
-    params.dstHeight = 1
-    params.WidthInBytes = nbytes
-    params.Height = 1
-    params.Depth = 1
+def make_kernel_node_params() -> Any:
+    params = _drv.CUgraphNodeParams()
+    params.type = _drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
     return params
 
 
-def make_memcpy_dtod_params(dst: int, src: int, nbytes: int) -> Any:
-    """Build a ``CUDA_MEMCPY3D`` for a 1-D device-to-device copy."""
-    params = _make_memcpy_params(dst, nbytes)
-    params.srcMemoryType = _CU_MEMORYTYPE_DEVICE
-    params.srcDevice = src
+def set_kernel_node_params(params: Any, func: Any, grid: tuple[int, ...], block: tuple[int, ...], args: list[Any], shared_mem: int) -> Any:
+    """Keep args and the returned pointer array alive until the last call that passes params to CUDA."""
+    kernel = params.kernel
+    kernel.func = func
+    kernel.gridDimX, kernel.gridDimY, kernel.gridDimZ = (*grid, 1, 1)[:3]
+    kernel.blockDimX, kernel.blockDimY, kernel.blockDimZ = (*block, 1, 1)[:3]
+    kernel.sharedMemBytes = shared_mem
+    argv = _kernel_args(args)
+    kernel.kernelParams = addressof(argv)
+    return argv
+
+
+def _make_memcpy_node_params(ctx: Any, dst: CUdeviceptr, nbytes: int) -> tuple[Any, Any]:
+    params = _drv.CUgraphNodeParams()
+    params.type = _drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMCPY
+    params.memcpy.copyCtx = ctx
+    copy = params.memcpy.copyParams
+    copy.WidthInBytes = copy.srcPitch = copy.dstPitch = nbytes
+    copy.Height = copy.Depth = copy.srcHeight = copy.dstHeight = 1
+    copy.dstMemoryType = _drv.CUmemorytype.CU_MEMORYTYPE_DEVICE
+    copy.dstDevice = dst
+    return params, copy
+
+
+def make_memcpy_dtod_params(ctx: Any, dst: CUdeviceptr, src: CUdeviceptr, nbytes: int) -> Any:
+    params, copy = _make_memcpy_node_params(ctx, dst, nbytes)
+    copy.srcMemoryType = _drv.CUmemorytype.CU_MEMORYTYPE_DEVICE
+    copy.srcDevice = src
     return params
 
 
-def make_memcpy_htod_params(dst: int, src_host: int, nbytes: int) -> Any:
-    """Build a ``CUDA_MEMCPY3D`` for a 1-D host-to-device copy."""
-    params = _make_memcpy_params(dst, nbytes)
-    params.srcMemoryType = _CU_MEMORYTYPE_HOST
-    params.srcHost = src_host
+def make_memcpy_htod_params(ctx: Any, dst: CUdeviceptr, src: int, nbytes: int) -> Any:
+    params, copy = _make_memcpy_node_params(ctx, dst, nbytes)
+    copy.srcMemoryType = _drv.CUmemorytype.CU_MEMORYTYPE_HOST
+    copy.srcHost = src
+    return params
+
+
+def memcpy_node_arg(params: Any, index: int) -> c_void_p:
+    """Return a writable view of the copy's destination or source address."""
+    copy = params.memcpy.copyParams
+    field = copy.dstDevice if index == 0 else copy.srcDevice
+    return c_void_p.from_address(field.getPtr())
+
+
+def make_event_record_node_params(event: int) -> Any:
+    params = _drv.CUgraphNodeParams()
+    params.type = _drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_EVENT_RECORD
+    params.eventRecord.event = event
     return params
 
 
@@ -335,12 +302,8 @@ def launch_kernel(
     gx, gy, gz = (*grid, 1, 1, 1)[:3]
     bx, by, bz = (*block, 1, 1, 1)[:3]
 
-    param_array = (c_void_p * len(args))()
-    for i, w in enumerate(args):
-        param_array[i] = addressof(w)
-    kernel_params = addressof(param_array)
-
-    _check(_drv.cuLaunchKernel(func, gx, gy, gz, bx, by, bz, shared_mem_bytes, stream, kernel_params, 0))
+    argv = _kernel_args(args)
+    _check(_drv.cuLaunchKernel(func, gx, gy, gz, bx, by, bz, shared_mem_bytes, stream, addressof(argv), 0))
 
 
 def occupancy_max_potential_block_size(func: Any, dynamic_smem_size: int = 0, block_size_limit: int = 0) -> tuple[int, int]:
@@ -459,18 +422,18 @@ __all__ = [
     "module_load_data",
     "module_get_function",
     "graph_create",
-    "graph_add_kernel_node",
-    "graph_add_event_record_node",
-    "graph_add_memcpy_node",
+    "graph_add_node",
     "graph_instantiate",
     "graph_launch",
     "graph_exec_destroy",
     "graph_destroy",
-    "graph_exec_kernel_node_set_params",
-    "graph_exec_memcpy_node_set_params",
+    "graph_exec_node_set_params",
     "make_kernel_node_params",
+    "set_kernel_node_params",
     "make_memcpy_dtod_params",
     "make_memcpy_htod_params",
+    "memcpy_node_arg",
+    "make_event_record_node_params",
     "launch_kernel",
     "occupancy_max_potential_block_size",
     "nvrtc_compile_to_cubin",
