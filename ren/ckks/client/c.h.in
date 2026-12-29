@@ -1,0 +1,9 @@
+// Return zero on success and -1 on a client or write error.
+int ${name}_client_create(${name}_client **out);
+void ${name}_client_destroy(${name}_client *client);
+
+// Use a fresh secret seed from a cryptographic RNG for each keygen and encrypt call.
+// Consume each evaluation-key polynomial before write returns. A nonzero return
+// cancels generation. Discard all partial output on error.
+int ${name}_keygen(const uint8_t seed[${NAME}_SEED_BYTES], ${name}_secret_key *secret, ${name}_public_key *pk,
+               int (*write)(void *ctx, const void *data, size_t bytes), void *ctx);

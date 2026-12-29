@@ -1,0 +1,78 @@
+struct ${name}_client {
+  ren_${name}_ops_encrypt *encrypt;
+  ren_${name}_ops_decrypt *decrypt;
+  struct codec codec;
+};
+
+void ${name}_client_destroy(${name}_client *client) {
+  if (!client) return;
+  ren_${name}_ops_decrypt_destroy(client->decrypt);
+  ren_${name}_ops_encrypt_destroy(client->encrypt);
+  free(client);
+}
+
+int ${name}_client_create(int device, ${name}_client **out) {
+  *out = NULL;
+  ${name}_client *client = calloc(1, sizeof(*client));
+  if (!client) return -1;
+  int status = ren_${name}_ops_encrypt_create(device, &client->encrypt);
+  if (!status) status = ren_${name}_ops_decrypt_create(device, &client->decrypt);
+  if (status) {
+    ${name}_client_destroy(client);
+    return status;
+  }
+  init_codec(&client->codec);
+  *out = client;
+  return 0;
+}
+
+static void *output_at(void *ctx, size_t slot, size_t bytes) {
+  return ((void **)ctx)[slot];
+}
+
+struct keygen_state {
+  void *keys[3];
+  ${name}_key_output eval;
+  size_t used;
+};
+
+static void *next_output(void *ctx, size_t slot, size_t bytes) {
+  struct keygen_state *out = ctx;
+  if (slot < 3) return out->keys[slot];
+  // Reserve both polynomials before writing the first half of a digit.
+  if ((slot - 3) % 2 == 0 && 2 * bytes > out->eval.capacity - out->used) {
+    if (out->eval.write(out->eval.ctx, out->eval.data, out->used)) return NULL;
+    out->used = 0;
+  }
+  unsigned char *dst = (unsigned char *)out->eval.data + out->used;
+  out->used += bytes;
+  return dst;
+}
+
+int ${name}_keygen(int device, const uint8_t seed[${NAME}_SEED_BYTES], ${name}_secret_key *secret, ${name}_public_key *pk, ${name}_key_output eval) {
+  if (eval.capacity < (eval.write ? ${NAME}_KEYGEN_BUFFER_BYTES : sizeof(${name}_evaluation_keys))) return -1;
+  ren_${name}_ops_keygen *keygen;
+  int status = ren_${name}_ops_keygen_create(device, &keygen);
+  if (status) return status;
+  struct keygen_state out = {.keys = {secret->data, pk->a, pk->b}, .eval = eval};
+  status = ren_${name}_ops_keygen_run(keygen, NULL, seed, next_output, &out);
+  ren_${name}_ops_keygen_destroy(keygen);
+  if (!status && eval.write && eval.write(eval.ctx, eval.data, out.used)) return -1;
+  return status;
+}
+
+int ${name}_encrypt(${name}_client *client, const ${name}_public_key *pk, const ${name}_slot *values, size_t count,
+                const uint8_t seed[${NAME}_SEED_BYTES], ${name}_ciphertext *out) {
+  if (encode(&client->codec, values, count)) return -1;
+  const void *inputs[] = {pk->a + key_offset, pk->b + key_offset, client->codec.words};
+  return ren_${name}_ops_encrypt_run(client->encrypt, inputs, seed, output_at, (void *[]){out->a, out->b});
+}
+
+int ${name}_decrypt(${name}_client *client, const ${name}_secret_key *secret, const ${name}_ciphertext *in, ${name}_slot *values, size_t count) {
+  if (count > SLOTS) return -1;
+  const void *inputs[] = {in->a, in->b, secret->data + key_offset};
+  int status = ren_${name}_ops_decrypt_run(client->decrypt, inputs, output_at, (void *[]){client->codec.words});
+  if (status) return status;
+  decode(&client->codec, values, count);
+  return 0;
+}

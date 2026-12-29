@@ -1,0 +1,32 @@
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+#define ${NAME}_N $n
+#define ${NAME}_SLOTS (${NAME}_N / 2)
+#define ${NAME}_LEVEL $level
+#define ${NAME}_SEED_BYTES $seed_bytes
+
+// Each handle supports one synchronous call at a time. The caller owns the inputs and outputs.
+typedef struct ${name}_client ${name}_client;
+typedef struct { double re, im; } ${name}_slot;
+
+// Keys and ciphertexts use Ren's prime-major NTT representation.
+typedef struct { $coeff_t data[$key_size]; } ${name}_secret_key;
+typedef struct { $coeff_t a[$key_size], b[$key_size]; } ${name}_public_key;
+typedef struct { $coeff_t a[$poly_size], b[$poly_size]; } ${name}_ciphertext;
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+$api
+// Encrypt up to ${NAME}_SLOTS complex values. The remaining slots are zero.
+int ${name}_encrypt(${name}_client *client, const ${name}_public_key *pk, const ${name}_slot *values, size_t count,
+                const uint8_t seed[${NAME}_SEED_BYTES], ${name}_ciphertext *out);
+// Write the first count slots to values.
+int ${name}_decrypt(${name}_client *client, const ${name}_secret_key *secret, const ${name}_ciphertext *in, ${name}_slot *values, size_t count);
+
+#ifdef __cplusplus
+}
+#endif

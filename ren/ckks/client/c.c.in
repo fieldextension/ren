@@ -1,0 +1,50 @@
+struct ${name}_client {
+  struct codec codec;
+  void *scratch;
+};
+
+int ${name}_client_create(${name}_client **out) {
+  *out = NULL;
+  ${name}_client *client = malloc(sizeof(*client));
+  if (!client) return -1;
+  const size_t enc = ren_${name}_ops_encrypt_scratch_bytes, dec = ren_${name}_ops_decrypt_scratch_bytes;
+  client->scratch = malloc(enc > dec ? enc : dec);
+  if (!client->scratch) {
+    free(client);
+    return -1;
+  }
+  init_codec(&client->codec);
+  *out = client;
+  return 0;
+}
+
+void ${name}_client_destroy(${name}_client *client) {
+  if (!client) return;
+  free(client->scratch);
+  free(client);
+}
+
+int ${name}_keygen(const uint8_t seed[${NAME}_SEED_BYTES], ${name}_secret_key *secret, ${name}_public_key *pk,
+               int (*write)(void *, const void *, size_t), void *ctx) {
+  void *scratch = malloc(ren_${name}_ops_keygen_scratch_bytes);
+  if (!scratch) return -1;
+  int status = ren_${name}_ops_keygen((void *[]){secret->data, pk->a, pk->b}, scratch, seed, write, ctx);
+  free(scratch);
+  return status;
+}
+
+int ${name}_encrypt(${name}_client *client, const ${name}_public_key *pk, const ${name}_slot *values, size_t count,
+                const uint8_t seed[${NAME}_SEED_BYTES], ${name}_ciphertext *out) {
+  if (encode(&client->codec, values, count)) return -1;
+  void *slots[] = {(void *)(pk->a + key_offset), (void *)(pk->b + key_offset), client->codec.words, out->a, out->b};
+  ren_${name}_ops_encrypt(slots, client->scratch, seed);
+  return 0;
+}
+
+int ${name}_decrypt(${name}_client *client, const ${name}_secret_key *secret, const ${name}_ciphertext *in, ${name}_slot *values, size_t count) {
+  if (count > SLOTS) return -1;
+  void *slots[] = {(void *)in->a, (void *)in->b, (void *)(secret->data + key_offset), client->codec.words};
+  ren_${name}_ops_decrypt(slots, client->scratch);
+  decode(&client->codec, values, count);
+  return 0;
+}

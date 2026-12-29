@@ -1,0 +1,24 @@
+#define ${NAME}_KEYGEN_BUFFER_BYTES $buffer_bytes
+
+typedef struct {
+$fields
+} ${name}_evaluation_keys;
+
+typedef struct {
+  void *data;
+  size_t capacity;
+  int (*write)(void *ctx, const void *data, size_t bytes);
+  void *ctx;
+} ${name}_key_output;
+
+// Return zero on success, a positive CUDA error, or -1 on a client or write error.
+int ${name}_client_create(int device, ${name}_client **out);
+void ${name}_client_destroy(${name}_client *client);
+
+// Generate a fresh secret seed with a cryptographic RNG for every keygen and encrypt call.
+// To retain all evaluation keys, pass {keys, sizeof(*keys), NULL, NULL}.
+// To stream them, provide at least ${NAME}_KEYGEN_BUFFER_BYTES and a write callback.
+// Each batch contains whole digits in ${name}_evaluation_keys order. Consume it before
+// returning zero. A nonzero return stops keygen. Discard partial output on error.
+int ${name}_keygen(int device, const uint8_t seed[${NAME}_SEED_BYTES],
+               ${name}_secret_key *secret, ${name}_public_key *pk, ${name}_key_output eval);
