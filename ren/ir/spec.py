@@ -237,7 +237,7 @@ def validate_kernel(nodes: Sequence[Node]) -> None:
     if is_specialized:
         (store,) = kernel.src
         if (value := store.src[1]).op in {Op.TO_RING, Op.RESCALE}:
-            # One work item per source coefficient writes every destination plane.
+            # Each work item writes one coefficient across all destination primes.
             src, dst = kernel.arg.ring, unwrap(value.ring)
             if src.n != dst.n:
                 raise ValueError(f"ring degree mismatch: {src.n} != {dst.n}")

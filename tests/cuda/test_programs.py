@@ -90,7 +90,7 @@ def test_ntt_rotation_and_multiplication_share_cuda_source():
     assert render_cuda(rotate.body) == render_cuda(mul.body)
 
 
-# Kernel body, expected entry point, thread count (None for explicit dimensions).
+# Kernel body, expected entry point and thread count (None for explicit launch dimensions).
 CASES = {
     "random_ternary": (_random(Ternary(N)), "ren_random_ternary", N),
     "random_sparse_ternary": (_random(SparseTernary(N, h=4)), "ren_random_sparse_ternary", None),

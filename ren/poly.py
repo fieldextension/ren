@@ -413,11 +413,7 @@ class Poly(OpMixin):
         return self * const_poly
 
     def rescale(self, target_moduli: tuple[int, ...]) -> Poly:
-        """Rescale into the target ring.
-
-        For each coefficient x, round x * Q_dst / Q_src to the nearest integer.
-        Q_src and Q_dst are the products of the source and destination moduli.
-        """
+        """Multiply each coefficient by prod(target_moduli) / self.ring.q and round to the nearest integer."""
         moduli = self.ring.moduli
         num_primes = len(moduli)
         target_set = set(target_moduli)

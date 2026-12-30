@@ -222,7 +222,7 @@ class RingTables:
 
 
 class RescaleTables:
-    """Precompute the factors in round(x*A/P) for added product A and removed product P."""
+    """Limb indices and weights for computing the remainder and the rescaled coefficients."""
 
     def __init__(self, src: RingSpec, dst: RingSpec):
         positions = {p: i for i, p in enumerate(src.moduli)}
@@ -230,19 +230,21 @@ class RescaleTables:
         removed = RingSpec(src.n, tuple(p for p in src.moduli if p not in dst.moduli), src.dtype)
         self.removed = ring(removed)
         self.removed_indices = _table(np.array([positions[p] for p in removed.moduli], dtype=np.uint32))
-        # New primes divide A. The scale is zero on those rows, so use an in-bounds index for the unused load.
+        # For a new prime q, added % q == 0. The input word has weight zero, so any valid index works.
         self.dst_indices = _table(np.array([positions.get(p, 0) for p in dst.moduli], dtype=np.uint32))
         prefixes, inverses = crt_precompute(removed.moduli)
         radix = 1 << (8 * src.dtype.itemsize)
-        # Each row multiplies a Montgomery word, adds the rounding bias and subtracts earlier digits.
+        # Each row starts from added * x + removed.q // 2 - sum(digit * prefix).
+        # Only x is already in Montgomery form, so multiply the other terms by radix.
         terms = (added, (removed.q // 2) * radix, *(-b * radix for b in prefixes))
 
         def row(p: int, factor: int) -> tuple[int, ...]:
             return tuple(t * factor % p for t in terms)
 
-        # Divide by the prefix for ordinary digits, or by P and keep one Montgomery factor for outputs.
+        # Divide by the product of the preceding primes to recover the next digit.
         digits = [row(p, inv) for p, inv in zip(removed.moduli, inverses, strict=True)]
         self.digit_weights = _table(np.array(digits, dtype=to_np_dtype(src.dtype)))
+        # Divide by the product of all removed primes. The extra factor of radix keeps the output in Montgomery form.
         rows = (row(q, radix * pow(removed.q, -1, q)) for q in dst.moduli)
         self.output_weights = ring(dst)._rows(("rescale", removed.moduli, added), rows, width=len(terms))
 

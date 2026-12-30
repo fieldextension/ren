@@ -32,7 +32,7 @@ def _expected(values, src, dst, mode):
 
 def _unreduced(values, ring):
     radix = 1 << (8 * ring.dtype.itemsize)
-    # The highest word congruent to xR can be much larger than its prime.
+    # Use the largest word congruent to x * radix modulo p to exercise unreduced inputs.
     return b"".join((radix - 1 - (radix - 1 - x * radix) % p).to_bytes(ring.dtype.itemsize, "little") for p in ring.moduli for x in values)
 
 
@@ -200,7 +200,7 @@ def test_rescale_unreduced_words_and_replay(dtype, bits, size, indices):
     dst = RingSpec(8, tuple(full.moduli[i] for i in indices), dtype)
     removed = prod(p for p in src.moduli if p not in dst.moduli)
     added = prod(q for q in dst.moduli if q not in src.moduli)
-    # Choose consecutive scaled remainders on opposite sides of the rounding boundary.
+    # Solve x * added = r (mod removed) for the two remainders closest to removed / 2.
     lo, hi = (r * pow(added, -1, removed) % removed for r in (removed // 2, removed // 2 + 1))
     values = [0, 1, lo, hi, -lo, -hi, src.q // 2, src.q - 1]
     rescale = jit(lambda x: x.rescale(dst.moduli))

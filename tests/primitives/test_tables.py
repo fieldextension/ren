@@ -107,7 +107,7 @@ def test_rescale_shares_rows_when_added_and_removed_primes_match():
     np.testing.assert_array_equal(_read_buf(full.removed_indices), [1, 3])
     np.testing.assert_array_equal(_read_buf(full.dst_indices), [0, 0, 2])
     assert _read_buf(full.output_weights)[4] == 0
-    # A different added product changes the scale even when the removed basis stays the same.
+    # Dropping the same primes without adding P0 changes both sets of weights.
     quotient = tables.rescale(src[1:], dst[2:])
     assert quotient.output_weights.storage_base is not full.output_weights
     assert quotient.digit_weights is not full.digit_weights

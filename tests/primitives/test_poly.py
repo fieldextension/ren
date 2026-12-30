@@ -615,7 +615,7 @@ def test_rescale_multi_prime_rounding_boundaries(dtype, bits, indices):
     full = _ring(4, [bits] * 6, dtype=dtype)
     src = full[:4]
     dst = RingSpec(4, tuple(full.moduli[i] for i in indices), dtype)
-    # Consecutive integers on either side of the first positive and negative half-step.
+    # After scaling, half falls just below 1/2 and half + 1 falls just above it.
     half = src.q // (2 * dst.q)
     source = Poly([half, half + 1, -half, -half - 1], src).ntt().realize()
     assert source.rescale(dst.moduli).to_centered_list() == [0, 1, 0, -1]
