@@ -236,17 +236,17 @@ def validate_kernel(nodes: Sequence[Node]) -> None:
         raise ValueError("polynomial kernels require a ring")
     if is_specialized:
         (store,) = kernel.src
-        if (value := store.src[1]).op is Op.TO_RING:
-            # TO_RING launches one work item per source coefficient and writes every destination plane.
-            src, dst = kernel.arg.ring, value.arg.ring
+        if (value := store.src[1]).op in {Op.TO_RING, Op.RESCALE}:
+            # One work item per source coefficient writes every destination plane.
+            src, dst = kernel.arg.ring, unwrap(value.ring)
             if src.n != dst.n:
                 raise ValueError(f"ring degree mismatch: {src.n} != {dst.n}")
             if src.dtype is not dst.dtype:
                 raise ValueError(f"ring dtype mismatch: {src.dtype} != {dst.dtype}")
             if value.src[0].arg.size != src.storage_size:
-                raise ValueError("TO_RING input size must match the source ring")
+                raise ValueError(f"{value.op.name} input size must match the source ring")
             if store.src[0].arg.size != dst.storage_size:
-                raise ValueError("TO_RING output size must match the destination ring")
+                raise ValueError(f"{value.op.name} output size must match the destination ring")
         return
 
     axis, effects = split_work_range(kernel)

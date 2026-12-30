@@ -12,10 +12,6 @@ from .kernels import load_kernel
 from .ntt import _build_merge_ntt_schedule, _build_radix8_ntt_schedule
 
 
-def _tpl(name: str, *args: str) -> str:
-    return f"{name}<{', '.join(args)}>"
-
-
 def _i32(value: int) -> Node:
     return Node.const(value, dtypes.int32)
 
@@ -50,7 +46,7 @@ def _lower_random(kernel: Node, out: Node, node: Node) -> Node:
     source = load_kernel("rand.cu")
 
     def sampler_name(name: str, *dtypes_: DType) -> str:
-        return _tpl(name, ring.dtype.name, *(dtype.name for dtype in dtypes_))
+        return f"{name}<{', '.join(dtype.name for dtype in (ring.dtype, *dtypes_))}>"
 
     if isinstance(node.arg, UniformModQ):
         validate_chacha_blocks(ring.storage_size)
@@ -97,29 +93,8 @@ def _lower_random(kernel: Node, out: Node, node: Node) -> Node:
             raise NotImplementedError(f"Unsupported distribution: {node.arg}")
 
 
-def _lower_rescale(kernel: Node, out: Node, node: Node) -> Node:
-    src_ring, dst_ring = kernel.arg.ring, node.arg
-    src_rt, dst_rt = tables.ring(src_ring), tables.ring(dst_ring)
-    rescale = tables.rescale(src_ring, dst_ring)
-    change = rescale.base_change
-    mont = (src_rt.primes, dst_rt.primes, src_rt.mont_p_inv, dst_rt.mont_p_inv)
-    factors = (change.inv_src, change.mi_r2_scaled, change.prod_r2_scaled, rescale.inv_prod_mont)
-    args: tuple[Node, ...] = (node.src[0], out, u64(src_ring.n), *mont, *rescale.index_tables, *factors)
-    if dst_ring.is_quotient_of(src_ring):
-        name = "ren_rescale_quotient"
-    else:
-        name = "ren_rescale_mixed"
-        args += (rescale.added_prod_removed_mont, rescale.added_prod_dst_mont)
-    name = _tpl(name, src_ring.dtype.name, f"{len(rescale.removed_src_indices)}ULL", f"{len(dst_ring.moduli)}ULL")
-    return Node.linear(program(load_kernel("rescale.cu"), name, args, outs=(1,), threads=src_ring.n))
-
-
-_base_rules = rules([
-    (specialized(Op.RESCALE), _lower_rescale),
-    (specialized(Op.RANDOM), _lower_random),
-])
-
-
 def call_lowering(arch: str) -> RuleSet:
-    ntt = specialized({Op.NTT, Op.INTT})
-    return _base_rules + rules([(ntt, partial(_lower_ntt, arch=arch))])
+    return rules([
+        (specialized({Op.NTT, Op.INTT}), partial(_lower_ntt, arch=arch)),
+        (specialized(Op.RANDOM), _lower_random),
+    ])

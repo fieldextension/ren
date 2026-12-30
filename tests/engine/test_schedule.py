@@ -969,22 +969,23 @@ def test_kernel_rejects_invalid_specialized_operation(build):
         lower_kernel(ast, PythonRenderer())
 
 
+@pytest.mark.parametrize("op", [Op.TO_RING, Op.RESCALE])
 @pytest.mark.parametrize(
     "src, input_size, output_size, message",
     [
         (RingSpec(4, (17,), dtypes.uint32), 4, 2, "ring degree mismatch"),
         (RingSpec(2, (17,), dtypes.uint64), 2, 2, "ring dtype mismatch"),
-        (RingSpec(2, (17, 113), dtypes.uint32), 2, 2, "TO_RING input size"),
-        (RingSpec(2, (17,), dtypes.uint32), 2, 1, "TO_RING output size"),
+        (RingSpec(2, (17, 113), dtypes.uint32), 2, 2, "{op} input size"),
+        (RingSpec(2, (17,), dtypes.uint32), 2, 1, "{op} output size"),
     ],
 )
-def test_kernel_rejects_incompatible_to_ring_parameters(src, input_size, output_size, message):
+def test_kernel_rejects_incompatible_basis_conversion_parameters(op, src, input_size, output_size, message):
     dst = RingSpec(2, (97,), dtypes.uint32)
     source = Node(Op.PARAM, dst.dtype, arg=ParamArg(1, input_size, "python"))
     output = Node(Op.PARAM, dst.dtype, arg=ParamArg(0, output_size, "python"))
-    value = Node(Op.TO_RING, dst.dtype, src=(source,), arg=ToRingArg(dst))
+    value = Node(op, dst.dtype, src=(source,), arg=ToRingArg(dst) if op is Op.TO_RING else dst)
     ast = Node.sink(output.store(value)).replace(arg=KernelInfo("python", src))
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ValueError, match=message.format(op=op.name)):
         spec.validate_kernel(tuple(ast.toposort()))
 
 

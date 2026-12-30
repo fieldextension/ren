@@ -6,8 +6,7 @@ import numpy as np
 import pytest
 
 import ren
-import ren.montgomery as mont
-from ren.dtype import dtypes, to_np_dtype
+from ren.dtype import dtypes
 from ren.engine.codegen import lower_calls
 from ren.ir import Node
 from ren.poly import Poly
@@ -99,73 +98,38 @@ def test_only_degree_independent_tables_share_across_degrees():
     assert not np.array_equal(_read_buf(small.n_inv), _read_buf(large.n_inv))
 
 
-def test_single_prime_base_change_reuses_montgomery_r2():
-    src, dst = RingSpec(N, (P0,)), RingSpec(N, (P1, P2, P3))
-    assert tables.base_change(src, dst).mi_r2_scaled is tables.ring(dst).mont_r2
-
-
-def test_base_change_shares_destination_rows_for_the_same_source():
-    src, dst = RingSpec(N, (P0, P1)), RingSpec(N, (P2, P3, P4))
-    full = tables.base_change(src, dst)
-    tail = tables.rescale(RingSpec(N, src.moduli + dst.moduli[1:]), dst[1:]).base_change
-    assert full.inv_src is tail.inv_src
-    for root, view in ((full.mi_r2_scaled, tail.mi_r2_scaled), (full.prod_r2_scaled, tail.prod_r2_scaled)):
-        assert view.storage_base is root
-        np.testing.assert_array_equal(_read_buf(view), _read_buf(root)[root.size // 3 :])
-
-    reversed_src = tables.base_change(RingSpec(N, (P1, P0)), dst)
-    np.testing.assert_array_equal(_read_buf(reversed_src.mi_r2_scaled).reshape(3, 2), _read_buf(full.mi_r2_scaled).reshape(3, 2)[:, ::-1])
+def test_rescale_shares_rows_when_added_and_removed_primes_match():
+    src = RingSpec(N, (P1, P2, P3, P4), dtypes.uint32)
+    dst = RingSpec(N, (P1, P0, P3), dtypes.uint32)
+    full, child = tables.rescale(src, dst), tables.rescale(src[1:], dst[1:])
+    assert child.output_weights.storage_base is full.output_weights
+    np.testing.assert_array_equal(_read_buf(child.output_weights), _read_buf(full.output_weights)[4:])
+    np.testing.assert_array_equal(_read_buf(full.removed_indices), [1, 3])
+    np.testing.assert_array_equal(_read_buf(full.dst_indices), [0, 0, 2])
+    assert _read_buf(full.output_weights)[4] == 0
+    # A different added product changes the scale even when the removed basis stays the same.
+    quotient = tables.rescale(src[1:], dst[2:])
+    assert quotient.output_weights.storage_base is not full.output_weights
+    assert quotient.digit_weights is not full.digit_weights
 
 
 @pytest.mark.parametrize("dtype,bits", [(dtypes.uint32, 31), (dtypes.uint64, 63)])
-def test_base_change_r2_tables_match_exact_values(dtype, bits):
-    primes = _ring(N, [bits] * 5, dtype=dtype).moduli
-    src, dst = primes[:3], (primes[4], primes[3])
-    bc = tables.base_change(RingSpec(N, src, dtype), RingSpec(N, dst, dtype))
-    partial_products = [prod(p for j, p in enumerate(src) if i != j) for i in range(len(src))]
-    shift = 2 * dtype.itemsize * 8
-    expected_mi = [(partial << shift) % q for q in dst for partial in partial_products]
-    expected_prod = [(prod(src) << shift) % q for q in dst]
-
-    np.testing.assert_array_equal(_read_buf(bc.mi_r2_scaled), np.asarray(expected_mi, dtype=to_np_dtype(dtype)), strict=True)
-    np.testing.assert_array_equal(_read_buf(bc.prod_r2_scaled), np.asarray(expected_prod, dtype=to_np_dtype(dtype)), strict=True)
-
-
-def test_rescale_tables_non_quotient_metadata():
-    src_ring = RingSpec(n=N, moduli=(P1, P2, P3, P4), dtype=dtypes.uint32)
-    dst_ring = RingSpec(n=N, moduli=(P0, P1, P3), dtype=dtypes.uint32)
-
-    rt = tables.rescale(src_ring, dst_ring)
-
-    assert rt.removed_src_indices == (1, 3)
-    assert rt.dst_src_indices == (None, 0, 2)
-
-    added_prod = P0
-    expected_removed = [mont.context(src_ring.dtype, modulus).encode(added_prod) for modulus in (P2, P4)]
-    expected_dst = [mont.context(dst_ring.dtype, modulus).encode(added_prod) for modulus in dst_ring.moduli]
-    np.testing.assert_array_equal(_read_buf(rt.added_prod_removed_mont), expected_removed)
-    np.testing.assert_array_equal(_read_buf(rt.added_prod_dst_mont), expected_dst)
-
-
-def test_rescale_tables_quotient_added_prod_is_one():
-    src_ring = RingSpec(n=N, moduli=(P0, P1, P2, P3), dtype=dtypes.uint32)
-    dst_ring = RingSpec(n=N, moduli=(P0, P1), dtype=dtypes.uint32)
-
-    rt = tables.rescale(src_ring, dst_ring)
-
-    one_removed = [mont.context(src_ring.dtype, modulus).encode(1) for modulus in (P2, P3)]
-    one_dst = [mont.context(dst_ring.dtype, modulus).encode(1) for modulus in dst_ring.moduli]
-    np.testing.assert_array_equal(_read_buf(rt.added_prod_removed_mont), one_removed)
-    np.testing.assert_array_equal(_read_buf(rt.added_prod_dst_mont), one_dst)
-
-
-def test_rescale_shares_rows_when_the_removed_primes_match():
-    src = RingSpec(N, (P1, P2, P3, P4), dtypes.uint32)
-    dst = RingSpec(N, (P0, P1, P3), dtypes.uint32)
-    full, child = tables.rescale(src, dst), tables.rescale(src, dst[1:])
-    root, view = full.inv_prod_mont, child.inv_prod_mont
-    assert view.storage_base is root
-    np.testing.assert_array_equal(_read_buf(view), _read_buf(root)[1:])
+def test_rescale_tables_match_exact_values(dtype, bits):
+    full = _ring(N, [bits] * 7, dtype=dtype)
+    src, dst = full[:5], full[3:]
+    removed = src.moduli[:3]
+    prefixes = [prod(removed[:i]) for i in range(len(removed))]
+    a, p = prod(dst.moduli[2:]), prod(removed)
+    radix = 1 << (8 * dtype.itemsize)
+    t = tables.rescale(src, dst)
+    terms = [p // 2, *(-b for b in prefixes)]
+    for i, q in enumerate(removed):
+        inv = pow(prefixes[i], -1, q)
+        row = _read_buf(t.digit_weights).reshape(len(removed), -1)[i]
+        np.testing.assert_array_equal(row, [a * inv % q, *(term * radix * inv % q for term in terms)])
+    for q, row in zip(dst.moduli, _read_buf(t.output_weights).reshape(len(dst.moduli), -1), strict=True):
+        inv = pow(p, -1, q)
+        np.testing.assert_array_equal(row, [a * inv * radix % q, *(v * inv * radix**2 % q for v in terms)])
 
 
 def test_conversion_table_view_with_63_bit_parent():

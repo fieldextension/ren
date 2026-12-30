@@ -43,7 +43,6 @@ _handlers = rules([
     (pat.n(Op.BITREVERSE), lambda n: (n.src, lambda k, src: _bit_reverse(src[0], n.arg))),
     (pat.n(Op.NTT), lambda n: (n.src, lambda k, src: k.backend._handle_ntt(k.ring, src[0]))),
     (pat.n(Op.INTT), lambda n: (n.src, lambda k, src: k.backend._handle_intt(k.ring, src[0]))),
-    (pat.n(Op.RESCALE), lambda n: (n.src, lambda k, src: k.backend._handle_rescale(k.ring, n.arg, src[0]))),
     (pat.n(Op.RANDOM), lambda n: (n.src, lambda k, src: rand(n.arg, k.ring, key=src[0].tobytes(), stream_id=src[1]))),
 ])
 
@@ -211,115 +210,6 @@ class PythonBackend(Backend):
             rows[batch] %= primes[batch, None]
             _ntt_backward(primes[batch], p_inv[batch], psis_inv[batch], n_inv[batch], rows[batch])
         return rows.reshape(-1)
-
-    def _handle_rescale(self, src_ring: RingSpec, dst_ring: RingSpec, operand: Any) -> np.ndarray:
-        primes = src_ring.moduli
-        num_q = len(dst_ring.moduli)
-        num_b = len(primes) - num_q
-        if dst_ring.moduli == primes[num_b:] or dst_ring.moduli == primes[:num_q]:
-            return self._handle_quotient_rescale(src_ring, dst_ring, operand)
-
-        coeff_np_dtype = to_np_dtype(src_ring.dtype)
-        src_rows = self._rns_rows(operand, src_ring)
-        rescale = tables.rescale(src_ring, dst_ring)
-        src_only = rescale.removed.moduli
-
-        dst_rows = np.zeros((len(dst_ring.moduli), src_ring.n), dtype=coeff_np_dtype)
-        added_prod_dst_mont = rescale.added_prod_dst_mont.as_typed_buffer() if rescale.added_prod != 1 else None
-        for dst_idx, src_idx in enumerate(rescale.dst_src_indices):
-            if src_idx is None:
-                continue
-            q = dst_ring.moduli[dst_idx]
-            mp = mont.context(src_ring.dtype, q)
-            shared = src_rows[src_idx] % q
-            if added_prod_dst_mont is not None:
-                shared = mp.mul(shared, int(added_prod_dst_mont[dst_idx]))
-            dst_rows[dst_idx] = shared
-
-        removed_rows = np.empty((len(src_only), src_ring.n), dtype=coeff_np_dtype)
-        added_prod_removed_mont = rescale.added_prod_removed_mont.as_typed_buffer() if rescale.added_prod != 1 else None
-        for b_idx, src_idx in enumerate(rescale.removed_src_indices):
-            p = src_only[b_idx]
-            mp = mont.context(src_ring.dtype, p)
-            removed = src_rows[src_idx] % p
-            if added_prod_removed_mont is not None:
-                removed = mp.mul(removed, int(added_prod_removed_mont[b_idx]))
-            removed_rows[b_idx] = removed
-
-        removed_in_dst_rows = _lift_limbs_mont(removed_rows, rescale.base_change)
-
-        result_rows = np.empty_like(dst_rows)
-        inv_prod_mont = rescale.inv_prod_mont.as_typed_buffer()
-        for dst_idx, modulus in enumerate(dst_ring.moduli):
-            mp = mont.context(src_ring.dtype, modulus)
-            diff = mp.sub(dst_rows[dst_idx], removed_in_dst_rows[dst_idx])
-            result_rows[dst_idx] = mp.mul(diff, int(inv_prod_mont[dst_idx]))
-        return result_rows.reshape(-1)
-
-    def _handle_quotient_rescale(self, src_ring: RingSpec, dst_ring: RingSpec, operand: Any) -> np.ndarray:
-        primes = src_ring.moduli
-        num_q = len(dst_ring.moduli)
-        num_b = len(primes) - num_q
-        a_rows = self._rns_rows(operand, src_ring)
-        rescale = tables.rescale(src_ring, dst_ring)
-
-        if dst_ring.moduli == primes[num_b:]:
-            q_rows = a_rows[num_b:].copy()
-            b_rows = a_rows[:num_b]
-        else:
-            q_rows = a_rows[:num_q].copy()
-            b_rows = a_rows[num_q:]
-
-        inv_prod_mont = rescale.inv_prod_mont.as_typed_buffer()
-        q_primes, b_primes = dst_ring.moduli, rescale.removed.moduli
-
-        if num_b == 1:
-            # Match CUDA's exact centering for a single removed prime.
-            b = b_primes[0]
-            remainder = mont.context(src_ring.dtype, b).decode(b_rows[0] % b)
-            correction = remainder > b // 2
-            b_in_q_rows = np.empty_like(q_rows)
-            for qi_idx, qi in enumerate(q_primes):
-                mp = mont.context(src_ring.dtype, qi)
-                b_in_q_rows[qi_idx] = mp.sub(mp.encode(remainder), np.where(correction, mp.encode(b), 0))
-        else:
-            b_in_q_rows = _lift_limbs_mont(b_rows, rescale.base_change)
-
-        for qi_idx, qi in enumerate(q_primes):
-            qi_mp = mont.context(src_ring.dtype, qi)
-            q_limb = q_rows[qi_idx] % qi
-            diff = qi_mp.sub(q_limb, b_in_q_rows[qi_idx])
-            q_rows[qi_idx] = qi_mp.mul(diff, int(inv_prod_mont[qi_idx]))
-        return q_rows.reshape(-1)
-
-
-def _lift_limbs_mont(limbs: np.ndarray, change: tables.BaseChangeTables) -> np.ndarray:
-    primes_old, primes_new = change.src.moduli, change.dst.moduli
-    dtype, n = change.src.dtype, change.src.n
-    inv_src = change.inv_src.as_typed_buffer()
-    mi_r2_scaled = change.mi_r2_scaled.as_typed_buffer()
-    prod_r2_scaled = change.prod_r2_scaled.as_typed_buffer()
-    coeff_dtype = to_np_dtype(dtype)
-    num_old = len(primes_old)
-    num_new = len(primes_new)
-    dst = np.empty((num_new, n), dtype=coeff_dtype)
-    t_rows = np.empty((num_old, n), dtype=coeff_dtype)
-
-    acc_float = np.zeros(n, dtype=np.float64)
-    for p_idx, p in enumerate(primes_old):
-        mp = mont.context(dtype, p)
-        t_rows[p_idx] = mp.mul(limbs[p_idx] % p, int(inv_src[p_idx]))
-        acc_float += np.asarray(t_rows[p_idx], dtype=np.float64) / float(p)
-    correction = np.floor(acc_float + 0.5).astype(np.int64, copy=False)
-
-    for dst_idx, q in enumerate(primes_new):
-        mp = mont.context(dtype, q)
-        mi_r2_scaled_row = mi_r2_scaled[dst_idx * num_old : (dst_idx + 1) * num_old]
-        acc = np.zeros(n, dtype=coeff_dtype)
-        for p_idx in range(num_old):
-            acc = mp.add(acc, mp.mul(t_rows[p_idx] % q, int(mi_r2_scaled_row[p_idx])))
-        dst[dst_idx] = mp.sub(acc, mp.mul(correction, int(prod_r2_scaled[dst_idx])))
-    return dst
 
 
 def _bit_reverse(x: np.ndarray, bits: int) -> np.ndarray | np.integer:
