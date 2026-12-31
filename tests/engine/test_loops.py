@@ -188,7 +188,43 @@ def test_cuda_reads_a_loop_invariant_value_before_the_loop():
     assert source.index("__ldg(&buf1[idx])") < source.index("for (")
 
 
+def test_multiple_mutable_outputs_without_a_work_range():
+    a, b, c = (_param(i, 2, dtypes.uint32, "c") for i in range(3))
+    zero, one = (Node.const(i, dtypes.index) for i in range(2))
+    first = a.index(zero).store(Node.const(1, dtypes.uint32))
+    second = a.index(one).store(Node.const(2, dtypes.uint32))
+    copied = b.after(first).index(zero).store(a.after(first).index(zero).load())
+    total = a.after(second).index(one).load() + b.after(copied).index(zero).load()
+    validate_kernel(tuple(_sink("c", c.index(zero).store(total)).toposort()))
+
+
+@pytest.mark.skipif(not CCompiler().is_available(), reason="requires a C compiler")
+def test_mutable_output_index_uses_the_value_before_the_first_store():
+    out, src = (_param(i, 4, dtypes.uint32, "c") for i in range(2))
+    p, j = Node.range(2, 0, AxisType.WEAK), Node.range(2, 1)
+    idx = p + 2 * j
+    init = out.index(idx).store(src.index(idx).load()).end(j)
+    row = out.after(init)
+    # Re-reading out[p] after the first store would redirect the second store to p + 2.
+    ptr = row.index(p + 2 * row.index(p).load().cast(dtypes.index))
+    first = ptr.store(Node.const(1, dtypes.uint32))
+    done = ptr.store(out.after(first).index(p).load() + 1)
+    result = _run(_sink("c", done.end(p)), "c", [4, 4], dtypes.uint32, np.zeros(4))
+    np.testing.assert_array_equal(result, [2, 2, 0, 0])
+
+
 def _invalid_kernels():
+    dst, other = (_param(i, 1, dtypes.uint32, "c") for i in range(2))
+    pos, one = Node.const(0, dtypes.index), Node.const(1, dtypes.uint32)
+    init = dst.index(pos).store(one)
+    item = dst.after(init).index(pos)
+    for device in ("python", "cuda:0"):
+        yield f"mutable_{device}", _sink(device, item.store(item.load())), "C kernel"
+    yield "input_only_after", _sink("c", item.store(other.after(init).index(pos).load())), "AFTER requires an output"
+    yield "mixed_overlap", _sink("c", other.index(pos).store(item.load()), other.index(pos).store(one)), "disjoint in-bounds stores"
+    yield "bare_load", _sink("c", item.store(dst.index(pos).load())), "cannot read its output"
+    yield "wrapper", _sink("c", item.store(dst.after(init) + one)), "must be indexed"
+
     extent = 128
     out, src = _param(0, 3 * extent, dtypes.uint32, "python"), _param(1, extent, dtypes.uint32, "python")
     idx, first = Node.range(extent, 0, AxisType.WEAK), Node.const(0, dtypes.index)

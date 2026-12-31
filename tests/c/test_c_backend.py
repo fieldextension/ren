@@ -1,5 +1,6 @@
 from fractions import Fraction
 from math import prod
+from random import Random
 import subprocess
 from unittest.mock import patch
 
@@ -10,17 +11,81 @@ from ren.backends.c.compiler import CCompiler
 from ren.context import Context
 from ren.device import Device
 from ren.dtype import dtypes
-from ren.engine.codegen import to_program
+from ren.engine.codegen import lower_calls, to_program
 from ren.engine.realize import link_linear, run_linear
 from ren.ir import Op
 from ren.ir.node import KernelInfo, Node
+from ren.ir.ranges import split_work_ranges
 from ren.poly import Poly
 from ren.polydist import DiscreteGaussian, SparseTernary, Ternary, UniformBounded, UniformModQ
 from ren.random import ChaChaRng
+from ren.ring import Domain
 
-from tests.utils import _ring, eval_scalar, mixed_prime_ring, neg_convolve_naive, rand_int_arr
+from tests.utils import _ring, eval_scalar, mixed_prime_ring, neg_convolve_naive, rand_int_arr, schedule_for
 
 pytestmark = pytest.mark.skipif(not CCompiler().is_available(), reason="requires a C compiler")
+
+
+@pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
+@pytest.mark.parametrize("n,k", [(1, 1), (2, 3), (16, 4), pytest.param(65536, 4, marks=pytest.mark.slow)])
+@pytest.mark.parametrize("inverse", [False, True])
+def test_generated_ntt_matches_python(dtype, n, k, inverse):
+    bits = dtype.itemsize * 8
+    ring = _ring(n, [bits - 1] * k, dtype=dtype)
+    raw = bytearray(Random(2027).randbytes(ring.nbytes))
+    for i, p in enumerate(ring.moduli):
+        for j, value in enumerate([(1 << bits) - 1, p + 1, p, p - 1, 0, 1][:n]):
+            offset = (i * n + j) * dtype.itemsize
+            raw[offset : offset + dtype.itemsize] = value.to_bytes(dtype.itemsize, "little")
+    data = bytes(raw)
+    domain = Domain.NTT if inverse else Domain.COEFF
+    x = Poly.frombytes(data, ring=ring, domain=domain, device="c").realize()
+    result = x.intt() if inverse else x.ntt()
+    y = Poly.frombytes(data, ring=ring, domain=domain, device="python").realize()
+    reference = y.intt() if inverse else y.ntt()
+    assert result.realize().tobytes() == reference.tobytes()
+    assert x.tobytes() == y.tobytes() == raw
+
+
+@pytest.mark.parametrize("inverse", [False, True])
+def test_generated_ntt_initializes_and_stays_in_each_prime_row(inverse):
+    ring = _ring(8, [31, 30, 29])
+    x = Poly.frombytes(bytes(ring.nbytes), ring=ring, domain=Domain.NTT if inverse else Domain.COEFF, device="c").realize()
+    (call,) = lower_calls(schedule_for((x.intt() if inverse else x.ntt()).node)).src
+    assert call.body.op is Op.SINK
+    nodes = call.body.toposort()
+    assert all(node.size < ring.n for node in nodes if node.op is Op.BUFFER)
+    (prime,), (done,) = split_work_ranges(call.body)
+    assert prime.src[0].const_val == len(ring.moduli)
+    (init,) = (store for store in call.body.stores if store.src[0].src[0].op is Op.PARAM)
+    (initialized,) = (n for n in nodes if n.op is Op.END and n.src[0] is init)
+    dst = init.src[0].src[0]
+
+    if inverse:
+        item, value = done.unwrap(Op.END).src
+        assert item.load() in value.toposort()
+        done = item.src[0].src[1]
+    pair = done.unwrap(Op.END)
+    assert done.op is Op.END and pair.op is Op.SINK
+    a, b = (store.src[0] for store in pair.src)
+    assert a.src[0] is b.src[0] is dst.after(initialized)
+    for store in pair.src:
+        assert {a.load(), b.load()} <= set(store.src[1].toposort())
+
+    def addresses(index):
+        loop = next((n for n in index.toposort() if n.op is Op.RANGE), None)
+        if loop is None:
+            yield index.const_val
+        else:
+            for i in range(loop.src[0].const_val):
+                yield from addresses(index.substitute({loop: Node.const(i, dtypes.index)}))
+
+    for p in range(len(ring.moduli)):
+        row = set(range(p * ring.n, (p + 1) * ring.n))
+        for ptr in nodes:
+            if ptr.op is Op.INDEX and ptr.src[0].base is dst:
+                touched = set(addresses(ptr.src[1].substitute({prime: Node.const(p, dtypes.index)})))
+                assert touched == row if ptr is init.src[0] else touched <= row
 
 
 def test_native_calls():

@@ -27,8 +27,8 @@ scheduled_call = rules([
 ])
 
 
-# AFTER orders the accesses to a register without changing what it names.
-_register = pat(Op.BUFFER).unwrap(Op.AFTER)
+# AFTER orders accesses without changing the storage they name.
+_buffer = pat({Op.BUFFER, Op.PARAM}).unwrap(Op.AFTER)
 
 
 _storage = rules([
@@ -43,12 +43,12 @@ _storage = rules([
 _scalar = pat(GroupOp.Elementwise | {Op.LOAD, Op.CONST, Op.AFTER, Op.RANGE, Op.SPECIAL})
 scalar = _storage + rules([
     (pat.n(Op.CONST, (), dtype=dtypes.weakint), lambda n: isinstance(n.arg, int)),
-    (pat.n(Op.INDEX, (pat.buf({Op.PARAM, Op.CONST_ARRAY}), pat(dtype=dtypes.index))), lambda n, buf: n.dtype is buf.dtype),
-    (pat(Op.PARAM).index(pat(dtype=dtypes.index)).store(_scalar), lambda: True),
+    (pat.n(Op.INDEX, (pat.buf(Op.CONST_ARRAY), pat(dtype=dtypes.index))), lambda n, buf: n.dtype is buf.dtype),
+    (pat.n(Op.INDEX, (_buffer, pat(dtype=dtypes.index))), lambda n: n.dtype is n.src[0].dtype),
+    (_buffer.index(pat(dtype=dtypes.index)).store(_scalar), lambda: True),
+    (pat.n(Op.AFTER, (pat.dst(Op.PARAM), pat({Op.END, Op.STORE}))), lambda n, dst: n.dtype is dst.dtype),
     # Registers hold one word type; wider values stay temporaries of a single iteration.
     (pat.n(Op.BUFFER, (), dtype=dtypes.uints), lambda n: isinstance(n.arg, ParamArg) and n.arg.addrspace is AddrSpace.REG and n.arg.buffer is None),
-    (pat.n(Op.INDEX, (_register, pat(dtype=dtypes.index))), lambda n: n.dtype is n.src[0].dtype),
-    (_register.index(pat(dtype=dtypes.index)).store(_scalar), lambda: True),
     (
         pat.n(Op.AFTER),
         lambda n: (
@@ -155,7 +155,7 @@ def _iterations(loops: Sequence[Node], env: dict[Node, int]) -> Iterator[dict[No
         yield from _iterations(loops[1:], env)
 
 
-def _validate_structure(nodes: Sequence[Node], axes: tuple[Node, ...]) -> None:
+def _validate_structure(nodes: Sequence[Node], axes: tuple[Node, ...], mutable: set[Node]) -> None:
     """Check loops, registers, and the planes written to shared or looped outputs."""
     ranges, ends = range_scopes(nodes)
     if ranges[nodes[-1]]:
@@ -180,6 +180,15 @@ def _validate_structure(nodes: Sequence[Node], axes: tuple[Node, ...]) -> None:
         raise ValueError("kernel requires one RANGE per loop id and one BUFFER per register slot")
     for loop in ends:
         values(loop.src[0])
+
+    # Lowering owns mutable output bounds, initialization and access ordering.
+    if mutable:
+        if nodes[-1].arg.device != "c":
+            raise ValueError("mutable outputs require a C kernel")
+        for node in nodes:
+            for i, source in enumerate(node.src):
+                if source.op is Op.AFTER and source.base in mutable and (i or node.op is not Op.INDEX):
+                    raise ValueError("a mutable output must be indexed after AFTER")
 
     # Two accesses to a register, one of them a STORE, need a dependency path between
     # them. Every valid order then reads and writes the register in the same sequence.
@@ -215,7 +224,7 @@ def _validate_structure(nodes: Sequence[Node], axes: tuple[Node, ...]) -> None:
     planes: defaultdict[Node, list[int]] = defaultdict(list)
     checked: set[Node] = set()
     for store in nodes[-1].stores:
-        if (buf := store_target(store)).op is not Op.PARAM:
+        if (buf := store_target(store)).op is not Op.PARAM or buf in mutable:
             continue
         idx = store.src[0].src[1]
         base, offset = idx, Node.const(0, dtypes.index)
@@ -280,8 +289,11 @@ def validate_kernel(nodes: Sequence[Node], *, lowered: bool = False) -> None:
     if Op.MOD_REDUCE in ops and (not weak or axes[0].src[0].const_val != kernel.arg.ring.storage_size):
         raise ValueError("work range must match the ring's storage size for modular arithmetic")
     outputs = set(get_output_slots(kernel))
-    if Op.BUFFER in ops or inner_axes or (axes and not weak) or len(outputs) != len(kernel.stores):
-        _validate_structure(nodes, axes)
+    mutable = {n.base for n in nodes if n.op is Op.AFTER and n.base.op is Op.PARAM}
+    if any(p.arg.slot not in outputs for p in mutable):
+        raise ValueError("AFTER requires an output parameter")
+    if mutable or Op.BUFFER in ops or inner_axes or (axes and not weak) or len(outputs) != len(kernel.stores):
+        _validate_structure(nodes, axes, mutable)
     elif set(kernel.stores) != set(effects):
         raise ValueError("kernel must contain only top-level STOREs")
     definitions = {s for n in nodes if n.op is Op.AFTER for s in n.src[1:]}
