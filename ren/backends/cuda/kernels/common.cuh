@@ -89,31 +89,3 @@ template <typename T>
 __device__ __host__ __forceinline__ T ren_mont_mul(T a, T b, T p, T p_inv) {
   return ren_mod_reduce(ren_mont_mul_lazy(a, b, p, p_inv), p);
 }
-
-template <typename T, unsigned long long NUM_PARTIALS>
-__device__ __forceinline__ T
-ren_lift_partials_approx(const unsigned long long (&partials)[NUM_PARTIALS],
-                         T q, T pinv_q, const T *mi_r2_scaled_row) {
-  using Wide = typename RenWord<T>::wide_t;
-  constexpr unsigned int bits = RenWord<T>::bits;
-  // Keep the sum of products below q*R so one Montgomery reduction finishes the lift.
-  Wide z = 0;
-  for (unsigned long long src_idx = 0; src_idx < NUM_PARTIALS; ++src_idx) {
-    z += (Wide)(T)partials[src_idx] * (Wide)__ldg(&mi_r2_scaled_row[src_idx]);
-    if ((T)(z >> bits) >= q)
-      z -= (Wide)q << bits;
-  }
-  const T t = (T)z * pinv_q;
-  return ren_mod_reduce((T)((z + (Wide)t * (Wide)q) >> bits), q);
-}
-
-template <typename T, unsigned long long NUM_PARTIALS>
-__device__ __forceinline__ T ren_lift_partials_exact(
-    const unsigned long long (&partials)[NUM_PARTIALS], long long correction,
-    T q, T pinv_q, const T *mi_r2_scaled_row, T prod_r2_scaled) {
-  const T acc = ren_lift_partials_approx<T, NUM_PARTIALS>(partials, q, pinv_q,
-                                                          mi_r2_scaled_row);
-  const T correction_mod = ren_mont_mul(
-      prod_r2_scaled, (T)((unsigned long long)correction), q, pinv_q);
-  return ren_mod_sub(acc, correction_mod, q);
-}

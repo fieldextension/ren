@@ -90,18 +90,14 @@ def test_ntt_rotation_and_multiplication_share_cuda_source():
     assert render_cuda(rotate.body) == render_cuda(mul.body)
 
 
-_mixed = RingSpec(N, (RING.moduli[0], RING.moduli[3]), dtype=RING.dtype)
-
-# Kernel body, expected entry point, thread count (None for explicit dimensions), output slot.
+# Kernel body, expected entry point and thread count (None for explicit launch dimensions).
 CASES = {
-    "rescale_quotient": (_specialized(Op.RESCALE, RING[:3], arg=RING[:2], out_size=RING[:2].storage_size), "ren_rescale_quotient", N, 1),
-    "rescale_mixed": (_specialized(Op.RESCALE, RING[:3], arg=_mixed, out_size=_mixed.storage_size), "ren_rescale_mixed", N, 1),
-    "random_ternary": (_random(Ternary(N)), "ren_random_ternary", N, 0),
-    "random_sparse_ternary": (_random(SparseTernary(N, h=4)), "ren_random_sparse_ternary", None, 0),
-    "random_uniform_bounded": (_random(UniformBounded(N, bound=100)), "ren_random_uniform_bounded", N, 0),
-    "random_uniform_mod_q": (_random(UniformModQ(N)), "ren_random_uniform_mod_q", N * 2, 0),
-    "random_gaussian": (_random(DiscreteGaussian(N, stdev=Fraction(16, 5))), "ren_random_sample", N, 0),
-    "random_large_gaussian": (_random(DiscreteGaussian(N, stdev=Fraction(1 << 20))), "ren_random_large_discrete_gaussian", None, 0),
+    "random_ternary": (_random(Ternary(N)), "ren_random_ternary", N),
+    "random_sparse_ternary": (_random(SparseTernary(N, h=4)), "ren_random_sparse_ternary", None),
+    "random_uniform_bounded": (_random(UniformBounded(N, bound=100)), "ren_random_uniform_bounded", N),
+    "random_uniform_mod_q": (_random(UniformModQ(N)), "ren_random_uniform_mod_q", N * 2),
+    "random_gaussian": (_random(DiscreteGaussian(N, stdev=Fraction(16, 5))), "ren_random_sample", N),
+    "random_large_gaussian": (_random(DiscreteGaussian(N, stdev=Fraction(1 << 20))), "ren_random_large_discrete_gaussian", None),
 }
 
 
@@ -125,6 +121,20 @@ def test_to_ring_generates_one_thread_per_coefficient(target, mode, cuda_rendere
     assert_matches_signature(call)
 
 
+@pytest.mark.parametrize("target", [RING[:2], RING[::3]], ids=["quotient", "mixed"])
+def test_rescale_generates_one_thread_per_coefficient(target, cuda_renderer):
+    body = _specialized(Op.RESCALE, RING[:3], arg=target, out_size=target.storage_size)
+    (call,) = _lower(body)
+    sink, source, _ = call.body.src
+    assert call.inputs[:2] == kernel_params(body.toposort())
+    assert call.inputs[2:] and all(arg.storage_base.op is Op.TABLE for arg in call.inputs[2:])
+    assert call.body.arg.outs == (0,) and call.body.arg.threads == N
+    assert len(sink.src) == 1 and sink.src[0].op is Op.END
+    assert all(n.op not in (Op.TO_RING, Op.RESCALE, Op.TO_RNS, Op.FROM_RNS) for n in sink.toposort())
+    assert f"if (idx >= {N}ULL) return;" in source.arg
+    assert_matches_signature(call)
+
+
 def test_to_rns_generates_one_thread_per_residue(cuda_renderer):
     ring = RING[:2]
     body = _specialized(Op.TO_RNS, ring, arg=ToRnsArg(ring, 3), in_dtype=dtypes.uint32, in_size=N * 3)
@@ -137,11 +147,11 @@ def test_to_rns_generates_one_thread_per_residue(cuda_renderer):
 
 @pytest.mark.parametrize("case", CASES)
 def test_lowered_program_matches_kernel_signature(case, cuda_renderer):
-    body, name, threads, out = CASES[case]
+    body, name, threads = CASES[case]
     (call,) = _lower(body)
     info = call.body.arg
     assert call.body.src[0].arg.name.split("<", 1)[0] == name
-    assert info.outs == (out,)
+    assert info.outs == (0,)
     if threads is None:
         assert info.threads == 0 and info.global_size and info.local_size
     else:
@@ -150,11 +160,11 @@ def test_lowered_program_matches_kernel_signature(case, cuda_renderer):
 
 
 def test_lowered_rescale_binds_caller_operands(cuda_renderer):
-    body = CASES["rescale_quotient"][0]
+    body = _specialized(Op.RESCALE, RING[:3], arg=RING[:2], out_size=RING[:2].storage_size)
     out, source = kernel_params(body.toposort())
     args = [(Node.param(i, out), Node.param(i + 1, source)) for i in (4, 6)]
     linear = compile_linear(Node(Op.LINEAR, src=tuple(body.call(*pair) for pair in args)))
-    assert [call.inputs[:2] for call in linear.src] == [(src, dst) for dst, src in args]
+    assert [call.inputs[:2] for call in linear.src] == args
 
 
 @pytest.mark.parametrize("body", [_generated(), _specialized(Op.NTT, RING[:2])], ids=["generated", "ntt"])

@@ -19,11 +19,21 @@ from ren.ring import Domain, Residue, RingSpec
 from tests.utils import _ring, eval_scalar, schedule_for
 
 
+def _encode(values, ring):
+    radix = 1 << (8 * ring.dtype.itemsize)
+    return b"".join((x * radix % q).to_bytes(ring.dtype.itemsize, "little") for q in ring.moduli for x in values)
+
+
 def _expected(values, src, dst, mode):
-    radix = 1 << (8 * src.dtype.itemsize)
     half = src.q // 2 if mode is Residue.BALANCED else 0
     reps = [(x + half) % src.q - half for x in values]
-    return b"".join((x * radix % q).to_bytes(src.dtype.itemsize, "little") for q in dst.moduli for x in reps)
+    return _encode(reps, dst)
+
+
+def _unreduced(values, ring):
+    radix = 1 << (8 * ring.dtype.itemsize)
+    # Use the largest word congruent to x * radix modulo p to exercise unreduced inputs.
+    return b"".join((radix - 1 - (radix - 1 - x * radix) % p).to_bytes(ring.dtype.itemsize, "little") for p in ring.moduli for x in values)
 
 
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
@@ -89,9 +99,7 @@ def test_bconv_shares_loads_and_writes_disjoint_planes():
 def test_bconv_preserves_unreduced_shared_words(dtype, mode):
     src = RingSpec(8, (17, 97), dtype)
     values = [0, -1, 1, 824, 825, -825, 1648, 1649]
-    radix = 1 << (8 * dtype.itemsize)
-    # The highest word congruent to xR can be much larger than its prime.
-    raw = b"".join((radix - 1 - (radix - 1 - x * radix) % p).to_bytes(dtype.itemsize, "little") for p in src.moduli for x in values)
+    raw = _unreduced(values, src)
     x = Poly.frombytes(raw, ring=src)
     dst = RingSpec(src.n, (97, 113), dtype)
     assert x._to_ring(dst, residue=mode).tobytes() == raw[src.n * dtype.itemsize :] + _expected(values, src, dst[1:], mode)
@@ -162,3 +170,41 @@ def test_bconv_weighted_sum_delays_reduction_until_the_bound(src, q):
             assert sum(bounds[start : end + 1]) >= q * radix
         start = end
     assert start == len(bounds)
+
+
+@pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
+def test_rescale_reuses_one_kernel_across_bases_and_limb_positions(dtype):
+    full = _ring(8, [30] * 8, dtype=dtype)
+    calls = []
+    for src, dst in [(full[:5], full[3:6]), (full[3:], full[2:5])]:
+        x = Poly(list(range(src.n)), src, device="python").realize()
+        linear = schedule_for(x.rescale(dst.moduli).node)
+        (call,) = lower_calls(linear).src
+        assert call.inputs[:2] == linear.src[0].inputs
+        assert call.inputs[2:] and all(arg.storage_base.op is Op.TABLE for arg in call.inputs[2:])
+        assert not {n.op for n in call.body.toposort()} & {Op.RESCALE, Op.TABLE, Op.CONST_ARRAY}
+        calls.append(call)
+    assert calls[0].body is calls[1].body
+    assert calls[0].inputs[2:] != calls[1].inputs[2:]
+
+
+@pytest.mark.parametrize("dtype,bits", [(dtypes.uint32, 31), (dtypes.uint64, 63)])
+@pytest.mark.parametrize(
+    "size,indices",
+    [(5, (3, 1)), (5, (6, 3, 0, 2, 1)), (5, (6, 3, 7, 1, 5)), (14, (14, 7, 1))],
+    ids=["quotient", "single-mixed", "mixed", "many-removed"],
+)
+def test_rescale_unreduced_words_and_replay(dtype, bits, size, indices):
+    full = _ring(8, [bits] * 15, dtype=dtype)
+    src = full[:size]
+    dst = RingSpec(8, tuple(full.moduli[i] for i in indices), dtype)
+    removed = prod(p for p in src.moduli if p not in dst.moduli)
+    added = prod(q for q in dst.moduli if q not in src.moduli)
+    # Solve x * added = r (mod removed) for the two remainders closest to removed / 2.
+    lo, hi = (r * pow(added, -1, removed) % removed for r in (removed // 2, removed // 2 + 1))
+    values = [0, 1, lo, hi, -lo, -hi, src.q // 2, src.q - 1]
+    rescale = jit(lambda x: x.rescale(dst.moduli))
+    for coeffs in (values, values[::-1]):
+        source = Poly.frombytes(_unreduced(coeffs, src), ring=src).realize()
+        rounded = [(x * dst.q + src.q // 2) // src.q for x in coeffs]
+        assert rescale(source).tobytes() == _encode(rounded, dst)

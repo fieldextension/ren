@@ -130,7 +130,7 @@ class RingTables:
     def mont_r2(self) -> Node:
         # R^2 mod p, for using Montgomery multiplication to convert to Montgomery form.
         # Shoup multiplication may be faster but requires twice as much storage.
-        return self.r2_scaled((1,))
+        return self._rows("r2", (ctx.r2 for ctx in self._contexts()))
 
     @property
     def mont_radix32(self) -> Node:
@@ -148,15 +148,6 @@ class RingTables:
     @property
     def ntt_psis_inv(self) -> Node:
         return self._psi_table(-1, 0)
-
-    @cached_property
-    def cofactors(self) -> tuple[int, ...]:
-        return tuple(self.ring.q // p for p in self.ring.moduli)
-
-    @cached_property
-    def cofactor_inverses(self) -> Node:
-        values = [pow(m, -1, p) for m, p in zip(self.cofactors, self.ring.moduli, strict=True)]
-        return _table(np.array(values, dtype=to_np_dtype(self.ring.dtype)))
 
     @cached_property
     def crt_inverses(self) -> Node:
@@ -188,11 +179,6 @@ class RingTables:
     def encoded_inverse(self, value: int) -> Node:
         rows = (ctx.encode(pow(value, -1, ctx.modulus)) for ctx in self._contexts())
         return self._rows(("inverse", value), rows)
-
-    def r2_scaled(self, values: tuple[int, ...]) -> Node:
-        """One row per prime with one R²-scaled entry per value."""
-        rows = (tuple(v * ctx.r2 % ctx.modulus for v in values) for ctx in self._contexts())
-        return self._rows(("r2", values), rows, width=len(values))
 
     def rotation_factors(self, k: int) -> Node:
         # A shift by k multiplies each NTT value by the kth power of its odd root.
@@ -235,64 +221,32 @@ class RingTables:
         return table
 
 
-@dataclass(frozen=True)
-class BaseChangeTables:
-    """Precomputed tables for RNS base conversion."""
-
-    src: RingSpec
-    dst: RingSpec
-
-    def __post_init__(self) -> None:
-        if self.src.n != self.dst.n:
-            raise ValueError(f"ring degree mismatch: {self.src.n} != {self.dst.n}")
-        if self.src.dtype is not self.dst.dtype:
-            raise ValueError(f"ring dtype mismatch: {self.src.dtype} != {self.dst.dtype}")
-
-    @property
-    def inv_src(self) -> Node:
-        return ring(self.src).cofactor_inverses
-
-    @property
-    def mi_r2_scaled(self) -> Node:
-        return ring(self.dst).r2_scaled(ring(self.src).cofactors)
-
-    @property
-    def prod_r2_scaled(self) -> Node:
-        return ring(self.dst).r2_scaled((self.src.q,))
-
-
 class RescaleTables:
-    """Precomputed constants and limb positions for one rescale."""
+    """Limb indices and weights for computing the remainder and the rescaled coefficients."""
 
     def __init__(self, src: RingSpec, dst: RingSpec):
         positions = {p: i for i, p in enumerate(src.moduli)}
-        dst_primes = set(dst.moduli)
-        removed = tuple(p for p in src.moduli if p not in dst_primes)
-        self.dst = dst
-        self.removed = RingSpec(src.n, removed, src.dtype)
-        self.removed_src_indices = tuple(positions[p] for p in removed)
-        self.dst_src_indices = tuple(positions.get(p) for p in dst.moduli)
-        self.added_prod = prod(p for p in dst.moduli if p not in positions)
-        self.base_change = base_change(self.removed, dst)
+        added = prod(q for q in dst.moduli if q not in positions)
+        removed = RingSpec(src.n, tuple(p for p in src.moduli if p not in dst.moduli), src.dtype)
+        self.removed = ring(removed)
+        self.removed_indices = _table(np.array([positions[p] for p in removed.moduli], dtype=np.uint32))
+        # For a new prime q, added % q == 0. The input word has weight zero, so any valid index works.
+        self.dst_indices = _table(np.array([positions.get(p, 0) for p in dst.moduli], dtype=np.uint32))
+        prefixes, inverses = crt_precompute(removed.moduli)
+        radix = 1 << (8 * src.dtype.itemsize)
+        # Each row starts from added * x + removed.q // 2 - sum(digit * prefix).
+        # Only x is already in Montgomery form, so multiply the other terms by radix.
+        terms = (added, (removed.q // 2) * radix, *(-b * radix for b in prefixes))
 
-    @cached_property
-    def index_tables(self) -> tuple[Node, Node]:
-        removed = np.array(self.removed_src_indices, dtype=np.uint32)
-        # Rescale kernels use UINT32_MAX for primes that only occur in the destination.
-        dst = np.array([i if i is not None else 0xFFFFFFFF for i in self.dst_src_indices], dtype=np.uint32)
-        return _table(removed), _table(dst)
+        def row(p: int, factor: int) -> tuple[int, ...]:
+            return tuple(t * factor % p for t in terms)
 
-    @property
-    def added_prod_removed_mont(self) -> Node:
-        return ring(self.removed).encoded_scalar(self.added_prod)
-
-    @property
-    def added_prod_dst_mont(self) -> Node:
-        return ring(self.dst).encoded_scalar(self.added_prod)
-
-    @property
-    def inv_prod_mont(self) -> Node:
-        return ring(self.dst).encoded_inverse(self.removed.q)
+        # Divide by the product of the preceding primes to recover the next digit.
+        digits = [row(p, inv) for p, inv in zip(removed.moduli, inverses, strict=True)]
+        self.digit_weights = _table(np.array(digits, dtype=to_np_dtype(src.dtype)))
+        # Divide by the product of all removed primes. The extra factor of radix keeps the output in Montgomery form.
+        rows = (row(q, radix * pow(removed.q, -1, q)) for q in dst.moduli)
+        self.output_weights = ring(dst)._rows(("rescale", removed.moduli, added), rows, width=len(terms))
 
 
 def _tree_node_type(dtype: DType) -> type[ctypes.Structure]:
@@ -497,6 +451,5 @@ class DiscreteGaussianTables:
 
 
 ring = cache(RingTables)
-base_change = cache(BaseChangeTables)
 rescale = cache(RescaleTables)
 discrete_gaussian = cache(DiscreteGaussianTables)

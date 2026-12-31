@@ -609,6 +609,18 @@ def test_rescale_single_prime_rounding_boundaries(dtype, remove_from_front: bool
     assert source.rescale(target_moduli).tolist() == expected
 
 
+@pytest.mark.parametrize("dtype,bits", [(dtypes.uint32, 31), (dtypes.uint64, 63)])
+@pytest.mark.parametrize("indices", [(2, 3), (4, 2), (4, 5)], ids=["quotient", "mixed", "disjoint"])
+def test_rescale_multi_prime_rounding_boundaries(dtype, bits, indices):
+    full = _ring(4, [bits] * 6, dtype=dtype)
+    src = full[:4]
+    dst = RingSpec(4, tuple(full.moduli[i] for i in indices), dtype)
+    # After scaling, half falls just below 1/2 and half + 1 falls just above it.
+    half = src.q // (2 * dst.q)
+    source = Poly([half, half + 1, -half, -half - 1], src).ntt().realize()
+    assert source.rescale(dst.moduli).to_centered_list() == [0, 1, 0, -1]
+
+
 @pytest.mark.parametrize("n", RING_DEGREES)
 def test_rescale_non_contiguous_subset(n: int):
     ring = mixed_prime_ring(n)

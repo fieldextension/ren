@@ -1,4 +1,4 @@
-"""Build scalar kernels for RNS basis changes and conversions to and from signed coefficient words."""
+"""Scalar kernels for RNS basis changes, rescaling and conversions to and from signed words."""
 
 from ren.dtype import dtypes
 from ren.engine.pattern import pat, rules
@@ -188,8 +188,63 @@ def _to_ring(kernel: Node, out: Node, conversion: Node) -> Node | None:
     return _rns_call(kernel, inputs, Node.sink(*stores).end(idx))
 
 
+def _rescale_sum(word: Node, digits: Node, weights: Node, offset: Node, k: Node, prime: Node, pinv: Node) -> Node:
+    """Accumulate one row modulo R * prime, where R is the word radix.
+
+    Reducing just the high word keeps the sum in range for a single Montgomery reduction.
+    """
+    dtype = prime.dtype
+    wide = dtypes.uint64 if dtype is dtypes.uint32 else dtypes.uint128
+    start = word.cast(wide) * weights.index(offset).load().cast(wide) + weights.index(offset + 1).load().cast(wide)
+    bits = 8 * dtype.itemsize
+    lo, hi = Node.const(0, dtypes.index), Node.const(1, dtypes.index)
+    acc = Node.register(k.axis_id, 2, dtype, digits.device)
+    low = acc.index(lo).store(start.cast(dtype))
+    init = acc.after(low).index(hi).store((start >> bits).cast(dtype))
+    partial = acc.after(init, k)
+    digit, weight = digits.index(k).load(), weights.index(offset + 2 + k).load()
+    # Since weight < prime, total <= (R - 1) * prime. Its high word is below prime, as mod_add requires.
+    total = digit.cast(wide) * weight.cast(wide) + partial.index(lo).load().cast(wide)
+    stored = partial.index(lo).store(total.cast(dtype))
+    high = acc.after(stored).index(hi)
+    done = high.store(mod_add(high.load(), (total >> bits).cast(dtype), prime)).end(k)
+    result = acc.after(done)
+    return mont_reduce(result.index(lo).load().cast(wide) + (result.index(hi).load().cast(wide) << bits), prime, pinv)
+
+
+def _rescale(kernel: Node, out: Node, conversion: Node) -> Node:
+    """Round x * A / P to the nearest integer.
+
+    A is the product of the added primes and P is the product of the removed primes.
+    """
+    ring, target = kernel.arg.ring, conversion.arg
+    t, dt = tables.rescale(ring, target), tables.ring(target)
+    basis = (t.removed_indices, t.removed.primes, t.removed.mont_p_inv, t.digit_weights)
+    output = (t.dst_indices, dt.primes, dt.mont_p_inv, t.output_weights)
+    inputs = (out, conversion.src[0], *basis, *output)
+    dst, src, removed, primes, pinvs, factors, indices, qs, qinvs, weights = (Node.param(slot, arg) for slot, arg in enumerate(inputs))
+    coeff = Node.range(ring.n, 0, AxisType.WEAK)
+
+    # P is odd, so (x * A + P // 2) // P rounds to the nearest integer.
+    # Use Garner's algorithm to recover the digits of the remainder r = (x * A + P // 2) % P.
+    digits = Node.register(0, primes.size, ring.dtype, kernel.arg.device)
+    i = Node.range(primes.size, 1)
+    word = src.index(coeff + removed.index(i).load().cast(dtypes.index) * ring.n).load()
+    width = primes.size + 2
+    current = digits.after(coeff, i)
+    digit = _rescale_sum(word, current, factors, i * width, Node.range(i, 2), primes.index(i).load(), pinvs.index(i).load())
+    done = current.index(i).store(digit).end(i)
+
+    # Evaluate (x * A + P // 2 - r) / P modulo each output prime.
+    j = Node.range(qs.size, 3)
+    word = src.index(coeff + indices.index(j).load().cast(dtypes.index) * ring.n).load()
+    value = _rescale_sum(word, digits.after(done), weights, j * width, Node.range(primes.size, 4), qs.index(j).load(), qinvs.index(j).load())
+    return _rns_call(kernel, inputs, dst.index(coeff + j * ring.n).store(value).end(j).end(coeff))
+
+
 rns_lowerings = rules([
     (pat.kernel.sink(pat.out(Op.PARAM).store(pat.conversion(Op.TO_RING))), _to_ring),
+    (pat.kernel.sink(pat.out(Op.PARAM).store(pat.conversion(Op.RESCALE))), _rescale),
     (pat.kernel.sink(pat.out(Op.PARAM).store(pat.conversion(Op.TO_RNS))), _to_rns),
     (pat.kernel.sink(pat.out(Op.PARAM).store(pat.conversion(Op.FROM_RNS))), _from_rns),
 ])

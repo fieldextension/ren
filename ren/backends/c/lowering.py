@@ -87,21 +87,7 @@ def _lower_random(kernel: Node, out: Node, node: Node) -> Node:
             raise NotImplementedError(f"Unsupported distribution: {node.arg}")
 
 
-def _lower_rescale(kernel: Node, out: Node, node: Node) -> Node:
-    src, dst = kernel.arg.ring, node.arg
-    rescale = tables.rescale(src, dst)
-    removed_rt, dst_rt = tables.ring(rescale.removed), tables.ring(dst)
-    source, suffix = _source(dst, "rescale.c", REN_NUM_REMOVED=len(rescale.removed.moduli))
-    removed_indices, dst_indices = rescale.index_tables
-    removed = (removed_indices, removed_rt.primes, removed_rt.mont_p_inv, removed_rt.crt_inverses)
-    kept = (dst_rt.primes, dst_rt.mont_p_inv, dst_rt.mont_r2, dst_indices)
-    factors = (rescale.added_prod_dst_mont, rescale.base_change.prod_r2_scaled, rescale.inv_prod_mont)
-    args = (node.src[0], out, *removed, rescale.added_prod_removed_mont, *kept, *factors)
-    return Node.linear(program(source, f"rescale_{suffix}", args, outs=(1,)))
-
-
 call_lowering = rules([
     (specialized({Op.NTT, Op.INTT}), _lower_ntt),
-    (specialized(Op.RESCALE), _lower_rescale),
     (specialized(Op.RANDOM), _lower_random),
 ])
