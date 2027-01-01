@@ -6,21 +6,10 @@
 
 #define REN_INLINE static inline __attribute__((unused))
 
-REN_INLINE unsigned int mod_add_u32(unsigned int a, unsigned int b,
-                                    unsigned int p) {
-  unsigned int s = a + b;
-  return (s >= p) ? (s - p) : s;
-}
-
 REN_INLINE unsigned long long
 mod_add_u64(unsigned long long a, unsigned long long b, unsigned long long p) {
   unsigned long long s = a + b;
   return (s >= p) ? (s - p) : s;
-}
-
-REN_INLINE unsigned int mod_sub_u32(unsigned int a, unsigned int b,
-                                    unsigned int p) {
-  return (a >= b) ? (a - b) : (a + p - b);
 }
 
 REN_INLINE unsigned long long

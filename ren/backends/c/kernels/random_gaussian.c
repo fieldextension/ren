@@ -9,10 +9,8 @@ typedef struct {
   unsigned int split_point;
 #if REN_SAMPLE_BITS == 8
   signed char children[3];
-#elif REN_SAMPLE_BITS == 16
-  short children[3];
 #else
-  int children[3];
+  short children[3];
 #endif
 } REN_NAME(tree_node);
 

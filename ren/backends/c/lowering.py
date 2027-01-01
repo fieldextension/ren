@@ -24,7 +24,7 @@ def _source(ring: RingSpec, filename: str, **sizes: int) -> tuple[str, str]:
     defines = {
         "coeff_t": ring.dtype.name,
         **{key: f"{value}ULL" for key, value in shape.items()},
-        **{op: f"{op}_{tag}" for op in ("mont_mul", "mod_add", "mod_sub")},
+        "mont_mul": f"mont_mul_{tag}",
     }
     source = "\n".join([
         load_kernel("modarith.h"),
